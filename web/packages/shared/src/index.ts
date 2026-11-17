@@ -57,6 +57,7 @@ export interface ExamPacket {
   resumed: boolean;
   exam: {
     id: string; name: string; exam_code: string; duration_minutes: number;
+    tenant_name?: string;
     show_score_immediately: boolean; show_review: boolean; show_explanations: boolean;
     max_attempts?: number | null; require_all_answered: boolean;
     anticheat: { enabled: boolean; leave_tolerance_seconds: number; penalty_mode: string; penalty_value: number; penalty_max: number; flag_threshold?: number | null; auto_submit_threshold?: number | null };

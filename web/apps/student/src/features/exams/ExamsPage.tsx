@@ -22,9 +22,9 @@ export default function ExamsPage() {
       <div className="st-head">
         <Logo size={22} />
         <div style={{ marginLeft: 'auto', display: 'flex', gap: 8, alignItems: 'center' }}>
-          <Link to="/history"><Button variant="ghost" className="btn-sm">Riwayat</Button></Link>
+          <span className="st-head-desktop"><Link to="/history"><Button variant="ghost" className="btn-sm">Riwayat</Button></Link></span>
           <ThemeToggle />
-          <Button variant="ghost" className="btn-sm" onClick={logout} aria-label="Keluar"><Icon name="logout" /></Button>
+          <span className="st-head-desktop"><Button variant="ghost" className="btn-sm" onClick={logout} aria-label="Keluar"><Icon name="logout" /></Button></span>
         </div>
       </div>
 
@@ -39,8 +39,8 @@ export default function ExamsPage() {
           if (rows.length === 0) return null;
           return (
             <section key={g.key}>
-              <h2 className="st-group-title">{g.label}</h2>
-              <div style={{ display: 'grid', gap: 10 }}>
+              <h2 className="st-group-title">{g.label} <span className="count-pill">{rows.length}</span></h2>
+              <div className="st-exam-grid">
                 {rows.map((e) => (
                   <Card key={e.exam_id} style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
                     <span className="st-exam-badge" aria-hidden="true">

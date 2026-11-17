@@ -358,6 +358,7 @@ func (s *Service) writePacket(w http.ResponseWriter, r *http.Request, tid, stude
 		flagThr, autoSub                   *int
 		antiEnabled, reqAll                bool
 		cameraEnabled                      bool
+		tenantName                         string
 	)
 	err := s.DB.WithTenantTx(r.Context(), tid, func(tx pgx.Tx) error {
 		if err := tx.QueryRow(r.Context(),
@@ -365,14 +366,15 @@ func (s *Service) writePacket(w http.ResponseWriter, r *http.Request, tid, stude
 			        e.shuffle_questions, e.shuffle_options, e.duration_minutes, e.max_attempts, qs.exam_code,
 			        e.show_score_immediately, e.show_review, e.show_explanations,
 			        e.penalty_mode, e.penalty_value, e.penalty_max, e.leave_tolerance_seconds, e.flag_threshold, e.auto_submit_threshold,
-			        e.anticheat_enabled, e.require_all_answered, e.camera_enabled
+			        e.anticheat_enabled, e.require_all_answered, e.camera_enabled, t.name
 			 FROM attempts a JOIN exams e ON e.id=a.exam_id JOIN question_sets qs ON qs.id=e.question_set_id
+			 JOIN tenants t ON t.id=a.tenant_id
 			 WHERE a.tenant_id=$1 AND a.id=$2 AND a.student_id=$3`, tid, attemptID, studentID).
 			Scan(&examID, &examName, &setVerID, &status, &deadline, &started, &seed,
 				&shufQ, &shufO, &durMin, &maxAtt, &examCode,
 				&showScore, &showReview, &showExpl,
 				&penaltyMode, &penaltyVal, &penaltyMax, &leaveTol, &flagThr, &autoSub,
-				&antiEnabled, &reqAll, &cameraEnabled); err != nil {
+				&antiEnabled, &reqAll, &cameraEnabled, &tenantName); err != nil {
 			return httpx.NotFound("attempt tidak ditemukan")
 		}
 		return nil
@@ -454,6 +456,7 @@ func (s *Service) writePacket(w http.ResponseWriter, r *http.Request, tid, stude
 		"resumed":    resumed,
 		"exam": map[string]any{
 			"id": examID, "name": examName, "exam_code": examCode, "duration_minutes": durMin,
+			"tenant_name": tenantName,
 			"show_score_immediately": showScore, "show_review": showReview, "show_explanations": showExpl,
 			"max_attempts": maxAtt, "require_all_answered": reqAll,
 			"anticheat": map[string]any{

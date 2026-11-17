@@ -19,6 +19,9 @@ const STATUS_LABEL: Record<string, string> = {
   active: 'Aktif',
   expired: 'Kedaluwarsa',
   purged: 'Dihapus',
+  closed: 'Ditutup',
+  paused: 'Dijeda',
+  scheduled: 'Terjadwal',
 };
 
 const STATUS_TONE: Record<string, BadgeTone> = {
@@ -36,6 +39,9 @@ const STATUS_TONE: Record<string, BadgeTone> = {
   awaiting_manual_grading: 'warn',
   read_only: 'warn',
   purged: 'danger',
+  closed: 'muted',
+  paused: 'warn',
+  scheduled: 'brand',
 };
 
 export const statusLabel = (status?: string | null): string =>

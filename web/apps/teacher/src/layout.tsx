@@ -1,7 +1,7 @@
-import React from 'react';
-import { NavLink, Outlet, useNavigate } from 'react-router-dom';
+import React, { useState } from 'react';
+import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { useApiQuery, logout as logoutAll } from '@flowcbt/api-client';
-import { ThemeToggle, Icon, Logo, type IconName } from '@flowcbt/ui';
+import { ThemeToggle, Icon, Logo, BottomSheet, type IconName } from '@flowcbt/ui';
 
 const NAV: { to: string; label: string; icon: IconName }[] = [
   { to: '/dashboard', label: 'Dashboard', icon: 'dashboard' },
@@ -20,9 +20,13 @@ const MOBILE_NAV: string[] = ['/dashboard', '/students', '/question-sets', '/exa
 // Layout guru/admin: sidebar di desktop, bottom nav di mobile (FR-11.2).
 export default function Layout() {
   const nav = useNavigate();
+  const { pathname } = useLocation();
+  const [moreOpen, setMoreOpen] = useState(false);
   const { data: me } = useApiQuery<any>(['me'], '/auth/me');
   const logout = () => { void logoutAll().finally(() => nav('/login')); };
   const items = me?.role === 'super_admin' ? [...NAV, ADMIN_NAV] : NAV;
+  const moreItems = items.filter((it) => !MOBILE_NAV.includes(it.to));
+  const moreActive = moreItems.some((it) => pathname === it.to || pathname.startsWith(it.to + '/'));
   const initials = (me?.name || '?')
     .split(' ').slice(0, 2).map((w: string) => w[0]).join('').toUpperCase();
 
@@ -86,7 +90,30 @@ export default function Layout() {
             <span>{it.label.split(' ')[0]}</span>
           </NavLink>
         ))}
+        {moreItems.length > 0 && (
+          <button type="button" className={'bnitem' + (moreActive ? ' active' : '')} onClick={() => setMoreOpen(true)} aria-haspopup="dialog">
+            <Icon name="list" />
+            <span>Lainnya</span>
+          </button>
+        )}
       </nav>
+
+      <BottomSheet open={moreOpen} onClose={() => setMoreOpen(false)} title="Menu lainnya">
+        <nav aria-label="Menu lainnya" style={{ display: 'grid', gap: 4 }}>
+          {moreItems.map((it) => (
+            <NavLink key={it.to} to={it.to} className={({ isActive }) => 'navlink' + (isActive ? ' active' : '')} onClick={() => setMoreOpen(false)}>
+              <Icon name={it.icon} />
+              {it.label}
+            </NavLink>
+          ))}
+          <div style={{ borderTop: '1px solid var(--muted)', marginTop: 8, paddingTop: 8 }}>
+            <button type="button" className="navlink" style={{ width: '100%', border: 0, background: 'transparent', cursor: 'pointer' }} onClick={logout}>
+              <Icon name="logout" />
+              Keluar
+            </button>
+          </div>
+        </nav>
+      </BottomSheet>
 
       <style>{`
         .t-sidebar { display: none; position: fixed; inset: 0 auto 0 0; width: 232px;
@@ -98,9 +125,10 @@ export default function Layout() {
         .t-bottomnav { position: fixed; bottom: 0; left: 0; right: 0; z-index: 25;
           display: flex; background: var(--surface); border-top: 1px solid var(--muted);
           padding-bottom: env(safe-area-inset-bottom); }
-        .bnitem { flex: 1; display: grid; justify-items: center; gap: 3px; padding: 9px 2px 8px;
-          font-size: 10.5px; font-weight: 600; color: var(--text-faint); text-decoration: none; }
+        .bnitem { flex: 1; display: grid; justify-items: center; align-content: center; gap: 3px; min-height: 48px; padding: 7px 2px 6px;
+          font-size: 10.5px; font-weight: 600; color: var(--text-faint); text-decoration: none; border: 0; background: transparent; cursor: pointer; }
         .bnitem.active { color: var(--brand-600); }
+        .bnitem .icon { width: 19px; height: 19px; }
         @media (min-width: 1025px) {
           .t-sidebar { display: flex; }
           .t-mobile-head, .t-bottomnav { display: none; }

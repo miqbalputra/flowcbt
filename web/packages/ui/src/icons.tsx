@@ -75,14 +75,21 @@ export function Icon({ name, size, className = '' }: { name: IconName; size?: nu
   );
 }
 
+// Monogram produk: mark tajam tanpa teks (dipakai header ujian & nav mobile).
+export function LogoMark({ size = 26 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 26 26" aria-hidden="true" style={{ flexShrink: 0 }}>
+      <rect width="26" height="26" rx="6" fill="var(--brand-600)" />
+      <path d="M7 13.8l3.4 3.4L19 8.6" stroke="#fff" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" fill="none" />
+    </svg>
+  );
+}
+
 // Wordmark produk: monogram sederhana + teks.
 export function Logo({ size = 26 }: { size?: number }) {
   return (
     <span style={{ display: 'inline-flex', alignItems: 'center', gap: 9, fontWeight: 700, letterSpacing: '-0.02em' }}>
-      <svg width={size} height={size} viewBox="0 0 26 26" aria-hidden="true">
-        <rect width="26" height="26" rx="7" fill="var(--brand-600)" />
-        <path d="M7 13.8l3.4 3.4L19 8.6" stroke="#fff" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" fill="none" />
-      </svg>
+      <LogoMark size={size} />
       FlowCBT
     </span>
   );

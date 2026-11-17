@@ -366,14 +366,14 @@ func (s *Service) StudentLogin(ctx context.Context, in StudentLoginInput, ip, ua
 	if !ok {
 		return nil, nil, httpx.TooManyRequests("terlalu banyak percobaan, coba lagi nanti")
 	}
-	var tenantID, studentID, pwHash, status string
+	var tenantID, studentID, pwHash, status, studentName string
 	err := s.DB.WithSystemTx(ctx, func(tx pgx.Tx) error {
 		if err := tx.QueryRow(ctx, `SELECT id FROM tenants WHERE code=$1 AND status <> 'purged'`, strings.ToUpper(in.TenantCode)).Scan(&tenantID); err != nil {
 			return httpx.Unauthorized("kode sekolah atau kredensial salah")
 		}
 		return tx.QueryRow(ctx,
-			`SELECT id, password_hash, status FROM students WHERE tenant_id=$1 AND username=$2 AND is_guest=false`,
-			tenantID, strings.ToLower(in.Username)).Scan(&studentID, &pwHash, &status)
+			`SELECT id, password_hash, status, name FROM students WHERE tenant_id=$1 AND username=$2 AND is_guest=false`,
+			tenantID, strings.ToLower(in.Username)).Scan(&studentID, &pwHash, &status, &studentName)
 	})
 	if err != nil {
 		return nil, nil, httpx.Unauthorized("kode sekolah atau kredensial salah")
@@ -385,7 +385,7 @@ func (s *Service) StudentLogin(ctx context.Context, in StudentLoginInput, ip, ua
 	if err != nil {
 		return nil, nil, err
 	}
-	return pair, map[string]any{"student_id": studentID, "tenant_id": tenantID, "role": "student"}, nil
+	return pair, map[string]any{"student_id": studentID, "tenant_id": tenantID, "role": "student", "name": studentName}, nil
 }
 
 // --- Login tanpa akun (peserta tamu) — FR-1.3 ---

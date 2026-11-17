@@ -64,7 +64,6 @@ async function main() {
 
   // ---- Teacher app ----
   const tctx = await browser.newContext();
-  await tctx.addInitScript((rt) => localStorage.setItem('flowcbt-refresh', rt), refresh);
   const page = await tctx.newPage();
 
   await page.goto(TEACHER + '/login', { waitUntil: 'networkidle' });
@@ -72,6 +71,11 @@ async function main() {
 
   await page.goto(TEACHER + '/register', { waitUntil: 'networkidle' });
   await scan(page, 'teacher /register', findings);
+
+  // Set refresh token sekali via evaluate (addInitScript akan menimpa token hasil
+  // rotasi di setiap navigasi sehingga sesi guru selalu jatuh kembali ke /login).
+  await page.evaluate((rt) => localStorage.setItem('flowcbt-refresh', rt), refresh);
+  await page.goto(TEACHER + '/dashboard', { waitUntil: 'networkidle' });
 
   const teacherRoutes = [
     '/dashboard', '/students', '/classes', '/question-sets', '/exams', '/exams/new',

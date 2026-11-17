@@ -49,15 +49,15 @@ export default function ExamsPage() {
             <tbody>
               {list.map((e) => (
                 <tr key={e.id}>
-                  <td>
+                  <td className="card-title">
                     <Link to={`/exams/${e.id}`} style={{ fontWeight: 600 }}>{e.name}</Link>
                     {e.token && <div className="card-sub mono">token {e.token}</div>}
                   </td>
-                  <td>{e.question_set_title}</td>
-                  <td className="mono" style={{ fontSize: 12 }}>{fmtDateTime(e.open_at)}</td>
-                  <td className="num">{e.duration_minutes} mnt</td>
-                  <td><Badge tone={statusTone(e.status)}>{statusLabel(e.status)}</Badge></td>
-                  <td style={{ textAlign: 'right' }}>
+                  <td data-label="Paket soal">{e.question_set_title}</td>
+                  <td className="mono" data-label="Dibuka" style={{ fontSize: 12 }}>{fmtDateTime(e.open_at)}</td>
+                  <td className="num" data-label="Durasi">{e.duration_minutes} mnt</td>
+                  <td data-label="Status"><Badge tone={statusTone(e.status)}>{statusLabel(e.status)}</Badge></td>
+                  <td data-label="Aksi" style={{ textAlign: 'right' }}>
                     <div style={{ display: 'flex', gap: 4, justifyContent: 'flex-end', flexWrap: 'wrap' }}>
                       <Link to={`/exams/${e.id}`}><Button variant="ghost">Detail</Button></Link>
                       {e.status === 'published' && <Link to={`/exams/${e.id}/cheating`}><Button variant="ghost">Curang</Button></Link>}

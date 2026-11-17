@@ -1,7 +1,7 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
 import './theme.css';
-import { Icon, Logo, type IconName } from './icons';
-export { Icon, Logo };
+import { Icon, Logo, LogoMark, type IconName } from './icons';
+export { Icon, Logo, LogoMark };
 export type { IconName };
 
 // ---- Tema (dark/light/system) — FR-11.1 ----
@@ -34,8 +34,7 @@ export function ThemeToggle() {
   const next = theme === 'dark' ? 'light' : theme === 'light' ? 'system' : 'dark';
   return (
     <button
-      className="btn btn-ghost btn-sm"
-      style={{ borderRadius: 999, padding: 0, width: 34, minHeight: 34, minWidth: 34, border: 'none' }}
+      className="btn btn-ghost btn-sm theme-toggle"
       aria-label={`Ganti tema (sekarang: ${theme})`}
       title={`Tema: ${theme} — klik untuk ${next}`}
       onClick={() => setTheme(next)}
@@ -65,6 +64,37 @@ export function Card({ children, className = '', style }: { children: React.Reac
 
 export function Badge({ children, tone = 'brand' }: { children: React.ReactNode; tone?: 'brand' | 'ok' | 'warn' | 'danger' | 'muted' }) {
   return <span className={`badge badge-${tone}`}>{children}</span>;
+}
+
+// Kerangka halaman autentikasi: panel brand (desktop) + formulir terpusat.
+export function AuthLayout({ title, subtitle, asideTitle, asidePoints, asideFoot, children, footer }: {
+  title: string; subtitle?: string; asideTitle: string; asidePoints: string[];
+  asideFoot?: string; children: React.ReactNode; footer?: React.ReactNode;
+}) {
+  return (
+    <div className="auth-shell">
+      <aside className="auth-aside">
+        <Logo size={28} />
+        <div className="auth-aside-copy">
+          <h2>{asideTitle}</h2>
+          <ul>
+            {asidePoints.map((p) => <li key={p}><span className="auth-check"><Icon name="check" size={12} /></span><span>{p}</span></li>)}
+          </ul>
+        </div>
+        <p className="auth-aside-foot">{asideFoot || 'FlowCBT · Computer Based Test'}</p>
+      </aside>
+      <main className="auth-main">
+        <div className="auth-tools"><ThemeToggle /></div>
+        <div className="auth-panel">
+          <div className="auth-mobile-brand"><Logo /></div>
+          <h1>{title}</h1>
+          {subtitle && <p className="auth-subtitle">{subtitle}</p>}
+          <Card className="auth-card">{children}</Card>
+          {footer && <div className="auth-footer">{footer}</div>}
+        </div>
+      </main>
+    </div>
+  );
 }
 
 export function Spinner() { return <span className="spinner" aria-label="memuat" />; }

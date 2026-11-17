@@ -79,12 +79,15 @@ func (s *Service) liveList(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, rows)
 }
 
-// liveExam: detail per siswa untuk satu ujian berjalan (FR-9.2) + publish ke SSE.
+// liveExam: detail per siswa untuk satu ujian berjalan (FR-9.2).
+// Penting: endpoint baca ini TIDAK boleh mem-publish SSE — publish dilakukan oleh
+// handler attempt saat ada perubahan. Jika endpoint ini publish, klien yang menerima
+// event akan memanggil liveExam lagi dan memicu loop request tanpa henti.
 func (s *Service) liveExam(w http.ResponseWriter, r *http.Request) {
-	s.writeLive(w, r, true)
+	s.writeLive(w, r)
 }
 
-func (s *Service) writeLive(w http.ResponseWriter, r *http.Request, publish bool) {
+func (s *Service) writeLive(w http.ResponseWriter, r *http.Request) {
 	tid := httpx.TenantIDFrom(r.Context())
 	examID := chi.URLParam(r, "examId")
 	var rows []map[string]any
@@ -132,9 +135,6 @@ func (s *Service) writeLive(w http.ResponseWriter, r *http.Request, publish bool
 	}
 	if rows == nil {
 		rows = []map[string]any{}
-	}
-	if publish {
-		s.PublishLive(tid, examID)
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"exam_id": examID, "participants": rows})
 }

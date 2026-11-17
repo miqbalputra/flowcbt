@@ -1,6 +1,6 @@
 // Unit test mesin offline (AC-1..AC-5) — dijalankan via vitest (node, tanpa browser).
 import { describe, expect, it } from 'vitest';
-import { drainOutbox, reduceAnswers, monotonicClock, calibrate, deadlineCountdownMs, connState, newEventId } from './engine';
+import { drainOutbox, reduceAnswers, monotonicClock, calibrate, deadlineCountdownMs, connState, newEventId, toWireEvents } from './engine';
 import type { SyncEvent } from '@flowcbt/shared';
 import type { OutboxStore } from './engine';
 
@@ -22,6 +22,11 @@ const ev = (id: string, qid: string, seq: number, payload: unknown): SyncEvent =
 });
 
 describe('outbox & sinkronisasi', () => {
+  it('toWireEvents membuang attemptId sebelum dikirim ke API', () => {
+    const wire = toWireEvents([{ ...ev('e1', 'q1', 1, { selected: 'A' }), attemptId: 'a1' }]);
+    expect(wire).toEqual([ev('e1', 'q1', 1, { selected: 'A' })]);
+  });
+
   it('AC-3: batch yang sama dikirim 2x → hanya dihapus setelah ACK, server menerima sekali (idempoten via client_event_id)', async () => {
     const store = new MemStore();
     await store.put(ev('e1', 'q1', 1, { selected: 'A' }));
@@ -30,6 +35,8 @@ describe('outbox & sinkronisasi', () => {
     const send = async (_a: string, events: SyncEvent[]) => {
       calls++;
       expect(events.length).toBe(2);
+      // outbox menyimpan attemptId untuk indeks; payload API tidak boleh membawanya
+      expect(events[0]).not.toHaveProperty('attemptId');
       return { acked: events.map((e) => ({ client_event_id: e.client_event_id })) }; // server ACK semua (idempoten)
     };
     const sent = await drainOutbox('a1', store, send);

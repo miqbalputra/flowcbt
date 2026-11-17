@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import { api, setAccessToken, setRefreshToken } from '@flowcbt/api-client';
-import { Button, Input, Card, useToast, ThemeToggle, Icon, Logo } from '@flowcbt/ui';
+import { Button, Input, useToast, Icon, AuthLayout } from '@flowcbt/ui';
 
 // Login tanpa akun (FR-1.3): data diri + kode ujian + token.
 export default function GuestPage() {
@@ -17,6 +17,7 @@ export default function GuestPage() {
       const r = await api<any>('POST', '/student/auth/guest', form, { token: false });
       setAccessToken(r.tokens.access_token);
       setRefreshToken(r.tokens.refresh_token);
+      try { localStorage.setItem('flowcbt-student-name', r.student?.name || form.name); } catch { /* localStorage tidak tersedia */ }
       toast(r.student?.is_guest ? 'Masuk sebagai peserta tamu' : 'Data Anda cocok dengan siswa terdaftar', 'ok');
       nav('/exams');
     } catch (err: any) {
@@ -27,14 +28,18 @@ export default function GuestPage() {
   };
 
   return (
-    <div className="auth-wrap">
-      <div className="auth-topbar"><span /><ThemeToggle /></div>
-      <div className="auth-hero">
-        <Logo />
-        <h1>Ikuti ujian tanpa akun</h1>
-        <p>Masukkan kode ujian dan token dari pengawas Anda.</p>
-      </div>
-      <Card>
+    <AuthLayout
+      title="Ikuti ujian tanpa akun"
+      subtitle="Masukkan kode ujian dan token dari pengawas Anda."
+      asideTitle="Masuk cepat, langsung mengerjakan."
+      asidePoints={[
+        'Cukup kode ujian, token, dan identitas singkat.',
+        'Data Anda dicocokkan dengan daftar peserta sekolah.',
+        'Soal dan jawaban tetap aman bila koneksi terputus.',
+      ]}
+      asideFoot="FlowCBT · Peserta tamu"
+      footer={<><Link to="/login">Masuk dengan akun</Link></>}
+    >
         <form onSubmit={submit} style={{ display: 'grid', gap: 14 }}>
           <label className="field">
             <span>Kode ujian</span>
@@ -68,8 +73,6 @@ export default function GuestPage() {
             {busy ? 'Memproses…' : 'Masuk'}
           </Button>
         </form>
-      </Card>
-      <p style={{ textAlign: 'center', marginTop: 18 }}><Link to="/login">Masuk dengan akun</Link></p>
-    </div>
+    </AuthLayout>
   );
 }

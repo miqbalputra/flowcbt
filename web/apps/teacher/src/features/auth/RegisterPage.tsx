@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { api } from '@flowcbt/api-client';
-import { Button, Input, Card, useToast, ThemeToggle, Icon, Logo } from '@flowcbt/ui';
+import { Button, Input, useToast, Icon, AuthLayout } from '@flowcbt/ui';
 
 const LEVELS = [['paud_tk', 'PAUD/TK'], ['sd_mi', 'SD/MI'], ['smp_mts', 'SMP/MTs'], ['sma_smk_ma', 'SMA/SMK/MA'], ['perguruan_tinggi', 'Perguruan Tinggi'], ['kursus_bimbel', 'Kursus/Bimbel'], ['lainnya', 'Lainnya']];
 
@@ -23,14 +23,18 @@ export default function RegisterPage() {
     } finally { setBusy(false); }
   };
   return (
-    <div className="auth-wrap">
-      <div className="auth-topbar"><span /><ThemeToggle /></div>
-      <div className="auth-hero">
-        <Logo />
-        <h1>Daftarkan sekolah Anda</h1>
-        <p>Gratis 14 hari — 1–10 siswa, 1 ujian. Tanpa kartu kredit.</p>
-      </div>
-      <Card>
+    <AuthLayout
+      title="Daftarkan sekolah Anda"
+      subtitle="Gratis 14 hari — 1–10 siswa, 1 ujian. Tanpa kartu kredit."
+      asideTitle="Siapkan ujian pertama dalam hitungan menit."
+      asidePoints={[
+        'Paket trial aktif otomatis, tanpa kartu kredit.',
+        'Import siswa dari Excel dan bagi kelas dengan cepat.',
+        'Bank soal dan ujian siap dipakai hari itu juga.',
+      ]}
+      asideFoot="FlowCBT · Pendaftaran sekolah"
+      footer={<><Link to="/login">Sudah punya akun? Masuk</Link></>}
+    >
         <form onSubmit={submit} style={{ display: 'grid', gap: 14 }}>
           <label className="field">
             <span>Nama lengkap</span>
@@ -68,10 +72,6 @@ export default function RegisterPage() {
             {busy ? 'Mendaftarkan…' : 'Mulai gratis'}
           </Button>
         </form>
-      </Card>
-      <p style={{ textAlign: 'center', marginTop: 18 }}>
-        <Link to="/login">Sudah punya akun? Masuk</Link>
-      </p>
-    </div>
+    </AuthLayout>
   );
 }

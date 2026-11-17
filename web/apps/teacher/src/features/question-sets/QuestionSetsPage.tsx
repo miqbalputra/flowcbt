@@ -77,13 +77,13 @@ export default function QuestionSetsPage() {
             <tbody>
               {list.map((s) => (
                 <tr key={s.id}>
-                  <td><input type="checkbox" className="table-check" aria-label={`Pilih ${s.title}`} checked={selected.includes(s.id)}
+                  <td className="td-check"><input type="checkbox" className="table-check" aria-label={`Pilih ${s.title}`} checked={selected.includes(s.id)}
                     onChange={(e) => setSelected(e.target.checked ? [...selected, s.id] : selected.filter((x) => x !== s.id))} /></td>
-                  <td><Link to={`/question-sets/${s.id}/edit`} style={{ fontWeight: 600 }}>{s.title}</Link><div className="card-sub mono">kode {s.exam_code}</div></td>
-                  <td>{s.subject_name}</td>
-                  <td className="num">{s.question_count} · {s.max_points} poin</td>
-                  <td><Badge tone={statusTone(s.status)}>{statusLabel(s.status)}</Badge></td>
-                  <td style={{ textAlign: 'right' }}>
+                  <td className="card-title"><Link to={`/question-sets/${s.id}/edit`} style={{ fontWeight: 600 }}>{s.title}</Link><div className="card-sub mono">kode {s.exam_code}</div></td>
+                  <td data-label="Mapel">{s.subject_name}</td>
+                  <td className="num" data-label="Isi">{s.question_count} · {s.max_points} poin</td>
+                  <td data-label="Status"><Badge tone={statusTone(s.status)}>{statusLabel(s.status)}</Badge></td>
+                  <td data-label="Aksi" style={{ textAlign: 'right' }}>
                     <div style={{ display: 'flex', gap: 4, justifyContent: 'flex-end', flexWrap: 'wrap' }}>
                       {s.status === 'published'
                         ? <Button variant="ghost" aria-label={`Unpublish ${s.title}`} onClick={() => void mutate(`/question-sets/${s.id}/unpublish`, 'POST', `${s.title} di-unpublish`)}>Unpublish</Button>

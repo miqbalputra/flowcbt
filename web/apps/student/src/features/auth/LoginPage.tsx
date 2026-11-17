@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import { api, setAccessToken, setRefreshToken } from '@flowcbt/api-client';
-import { Button, Input, Card, useToast, ThemeToggle, Icon, Logo } from '@flowcbt/ui';
+import { Button, Input, useToast, Icon, AuthLayout } from '@flowcbt/ui';
 
 export default function LoginPage() {
   const nav = useNavigate();
@@ -16,6 +16,10 @@ export default function LoginPage() {
       const r = await api<any>('POST', '/student/auth/login', form, { token: false });
       setAccessToken(r.tokens.access_token);
       setRefreshToken(r.tokens.refresh_token);
+      try {
+        if (r.student?.name) localStorage.setItem('flowcbt-student-name', r.student.name);
+        localStorage.setItem('flowcbt-tenant-code', form.tenant_code);
+      } catch { /* localStorage tidak tersedia */ }
       nav('/exams');
     } catch (err: any) {
       toast(err.message || 'Login gagal. Periksa kode sekolah, username, dan password Anda.', 'danger');
@@ -25,14 +29,18 @@ export default function LoginPage() {
   };
 
   return (
-    <div className="auth-wrap">
-      <div className="auth-topbar"><span /><ThemeToggle /></div>
-      <div className="auth-hero">
-        <Logo />
-        <h1>Masuk untuk mengerjakan ujian</h1>
-        <p>Gunakan akun yang diberikan sekolah Anda.</p>
-      </div>
-      <Card>
+    <AuthLayout
+      title="Masuk untuk mengerjakan ujian"
+      subtitle="Gunakan akun yang diberikan sekolah Anda."
+      asideTitle="Fokus mengerjakan, sisanya kami urus."
+      asidePoints={[
+        'Timer berjalan dari server, adil untuk semua peserta.',
+        'Jawaban tersimpan otomatis di perangkat dan tersinkron saat online.',
+        'Soal tampil nyaman dengan pengaturan ukuran teks dan mode gelap.',
+      ]}
+      asideFoot="FlowCBT · Ujian siswa"
+      footer={<>Tidak punya akun? <Link to="/guest">Masuk dengan kode ujian</Link></>}
+    >
         <form onSubmit={submit} style={{ display: 'grid', gap: 14 }}>
           <label className="field">
             <span>Kode sekolah</span>
@@ -51,10 +59,6 @@ export default function LoginPage() {
             {busy ? 'Memproses…' : 'Masuk'}
           </Button>
         </form>
-      </Card>
-      <p style={{ textAlign: 'center', color: 'var(--text-muted)', marginTop: 18 }}>
-        Tidak punya akun? <Link to="/guest">Masuk dengan kode ujian</Link>
-      </p>
-    </div>
+    </AuthLayout>
   );
 }

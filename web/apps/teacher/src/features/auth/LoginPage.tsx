@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { api, setAccessToken, setRefreshToken } from '@flowcbt/api-client';
-import { Button, Input, Card, useToast, ThemeToggle, Icon, Logo } from '@flowcbt/ui';
+import { Button, Input, useToast, Icon, AuthLayout } from '@flowcbt/ui';
 
 export default function LoginPage() {
   const nav = useNavigate();
@@ -21,14 +21,18 @@ export default function LoginPage() {
     } finally { setBusy(false); }
   };
   return (
-    <div className="auth-wrap">
-      <div className="auth-topbar"><span /><ThemeToggle /></div>
-      <div className="auth-hero">
-        <Logo />
-        <h1>Selamat datang kembali</h1>
-        <p>Masuk untuk mengelola soal, ujian, dan nilai sekolah Anda.</p>
-      </div>
-      <Card>
+    <AuthLayout
+      title="Selamat datang kembali"
+      subtitle="Masuk untuk mengelola soal, ujian, dan nilai sekolah Anda."
+      asideTitle="Ujian sekolah yang rapi dari awal sampai nilai."
+      asidePoints={[
+        'Bank soal, penugasan, dan pelaksanaan dalam satu alur.',
+        'Pantau peserta live dengan pencatatan pelanggaran.',
+        'Laporan instan siap diekspor ke Excel dan CSV.',
+      ]}
+      asideFoot="FlowCBT · Ruang guru & admin"
+      footer={<>Belum punya akun? <Link to="/register">Daftarkan sekolah Anda</Link></>}
+    >
         <form onSubmit={submit} style={{ display: 'grid', gap: 14 }}>
           <label className="field">
             <span>Email</span>
@@ -45,10 +49,6 @@ export default function LoginPage() {
             {busy ? 'Memproses…' : 'Masuk'}
           </Button>
         </form>
-      </Card>
-      <p style={{ textAlign: 'center', color: 'var(--text-muted)', marginTop: 18 }}>
-        Belum punya akun? <Link to="/register">Daftarkan sekolah Anda</Link>
-      </p>
-    </div>
+    </AuthLayout>
   );
 }

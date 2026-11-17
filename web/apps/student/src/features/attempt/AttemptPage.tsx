@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { api } from '@flowcbt/api-client';
-import { Button, Card, Badge, BottomSheet, ConnectionBadge, useToast, ThemeToggle, Icon } from '@flowcbt/ui';
+import { Button, Card, Badge, BottomSheet, useToast, ThemeToggle, Icon } from '@flowcbt/ui';
 import { fmtDuration, QUESTION_TYPE_LABEL, sanitizeHtml, stripHtml, type ExamPacket, type Question, type SyncEvent } from '@flowcbt/shared';
 import { db, LocalAttempt } from '../offline/db';
 import { calibrate, deadlineCountdownMs, drainOutbox, newEventId, type ServerClock } from '../offline/engine';
@@ -16,10 +16,15 @@ export default function AttemptPage() {
   const [answers, setAnswers] = useState<Record<string, { payload: any; flagged: boolean }>>({});
   const [idx, setIdx] = useState(0);
   const [showNav, setShowNav] = useState(false);
+  const [mapOpen, setMapOpen] = useState(true);
   const [online, setOnline] = useState(navigator.onLine);
   const [pending, setPending] = useState(0);
   const [left, setLeft] = useState<number | null>(null);
   const [warned, setWarned] = useState(0);
+  const [lastSyncAt, setLastSyncAt] = useState<string | null>(null);
+  const [studentName] = useState<string>(() => {
+    try { return localStorage.getItem('flowcbt-student-name') || 'Siswa'; } catch { return 'Siswa'; }
+  });
   const seqRef = useRef(0);
   const clockRef = useRef<ServerClock | null>(null);
   const startedPerfRef = useRef(0);
@@ -28,6 +33,9 @@ export default function AttemptPage() {
   const questions: Question[] = useMemo(() => packet?.questions || [], [packet]);
   const q: Question | undefined = questions[idx];
   const [scale, setScale] = useState(1);
+  const initials = studentName.split(' ').slice(0, 2).map((w) => w[0]).join('').toUpperCase() || 'S';
+  const tenantName = packet?.exam.tenant_name || 'FlowCBT';
+  const schoolInitials = tenantName.replace(/\([^)]*\)/g, '').trim().split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0]).join('').toUpperCase() || 'FC';
 
   // muat attempt dari IndexedDB (pemulihan, FR-7.8) + mulai jam monotonic terkalibrasi server
   useEffect(() => {
@@ -97,6 +105,7 @@ export default function AttemptPage() {
         return res;
       }, (left) => setPending(left));
       if (n > 0) setPending((p) => Math.max(0, p - n));
+      setLastSyncAt(new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', hour12: false }));
     } catch { /* tetap offline; akan dicoba lagi */ }
   }, [id]);
 
@@ -166,7 +175,7 @@ export default function AttemptPage() {
     setAnswers((prev) => ({ ...prev, [qid]: { ...prev[qid], payload } }));
     const ev: SyncEvent & { attemptId: string } = {
       client_event_id: newEventId(), type: 'answer', question_id: qid, payload, seq: ++seqRef.current,
-      client_ts: new Date().toISOString(), elapsed_ms: clockRef.current ? clockRef.current.nowMs() - Date.parse(att!.serverNowIso) : undefined,
+      client_ts: new Date().toISOString(), elapsed_ms: clockRef.current ? Math.round(clockRef.current.nowMs() - Date.parse(att!.serverNowIso)) : undefined,
       attemptId: id!,
     };
     await pushEvent(ev);
@@ -215,8 +224,9 @@ export default function AttemptPage() {
   useEffect(() => {
     if (!att || showNav) return;
     const onKey = (e: KeyboardEvent) => {
-      const tag = (document.activeElement?.tagName || '').toUpperCase();
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || e.ctrlKey || e.metaKey || e.altKey) return;
+      const el = document.activeElement as HTMLElement | null;
+      const tag = (el?.tagName || '').toUpperCase();
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el?.isContentEditable || e.ctrlKey || e.metaKey || e.altKey) return;
       const key = e.key.toUpperCase();
       if (/^[A-E]$/.test(key)) {
         const oid = optionIds[key.charCodeAt(0) - 65];
@@ -242,19 +252,21 @@ export default function AttemptPage() {
 
   const questionMap = (
     <>
-      <div className="qmap-grid">
+      <div className="qmap-grid" id="qmap-grid">
         {questions.map((qq, i) => {
           const a = answers[qq.id];
           const answered = a?.payload != null;
           return (
             <button
               key={qq.id}
+              type="button"
               onClick={() => { setIdx(i); setShowNav(false); }}
               className={'qmap-tile' + (answered ? ' answered' : '') + (a?.flagged ? ' flagged' : '') + (i === idx ? ' current' : '')}
               aria-label={`Soal ${i + 1}${answered ? ', sudah dijawab' : ''}${a?.flagged ? ', ragu-ragu' : ''}`}
-              aria-current={i === idx}
+              aria-current={i === idx ? 'step' : undefined}
             >
               {i + 1}
+              {a?.flagged && <Icon name="flag" className="qmap-flag" />}
             </button>
           );
         })}
@@ -263,7 +275,10 @@ export default function AttemptPage() {
         <span><i style={{ background: 'var(--ok)', borderColor: 'var(--ok)' }} />Terjawab</span>
         <span><i style={{ background: 'var(--warn)', borderColor: 'var(--warn)' }} />Ragu-ragu</span>
         <span><i />Kosong</span>
-        <span><i style={{ border: '2px solid var(--brand-600)' }} />Aktif</span>
+        <span><i className="current-i" />Aktif</span>
+      </div>
+      <div className="exam-shortcuts">
+        <kbd className="kb">A–E</kbd> pilih · <kbd className="kb">R</kbd> ragu-ragu · <kbd className="kb">←</kbd> <kbd className="kb">→</kbd> pindah soal
       </div>
     </>
   );
@@ -271,30 +286,40 @@ export default function AttemptPage() {
   return (
     <div className="exam-shell" style={{ ['--exam-scale' as any]: scale }}>
       <header className="exam-header">
-        <div style={{ minWidth: 0 }}>
-          <div className="e-title">{packet.exam.name}</div>
-          <div className="e-sub">Ujian · {questions.length} soal · {answeredCount} terjawab</div>
+        <div className="e-left">
+          <span className="inst-mark" role="img" aria-label={tenantName} title={tenantName}>{schoolInitials}</span>
+          <div style={{ minWidth: 0 }}>
+            <div className="e-title">{packet.exam.name}</div>
+            <div className="e-sub">{tenantName} · Soal {idx + 1}/{questions.length} · {answeredCount} terjawab</div>
+          </div>
+          <span className={'sync-dot' + (pending > 0 || !online ? ' warn' : '')} role="status" aria-live="polite"
+            title={pending > 0 ? `${pending} jawaban menunggu terkirim` : online ? 'Semua jawaban tersimpan' : 'Offline — jawaban tersimpan di perangkat'}>
+            <span className="dot" aria-hidden="true" />
+            <span className="e-sync-text">
+              {pending > 0 ? `${pending} menunggu` : online ? (lastSyncAt ? `Tersimpan ${lastSyncAt}` : 'Tersimpan') : 'Offline'}
+            </span>
+            <span className="sr-only">
+              {pending > 0 ? `${pending} jawaban menunggu terkirim` : online ? 'Tersimpan' : 'Offline'}
+            </span>
+          </span>
         </div>
-        <span className={'sync-dot' + (pending > 0 || !online ? ' warn' : '')} role="status" aria-live="polite">
-          <span className="dot" style={{ background: 'currentColor' }} aria-hidden="true" />
-          {pending > 0 ? `${pending} menunggu` : online ? 'Tersimpan' : 'Offline'}
-        </span>
-        <div style={{ flex: 1 }} />
-        <span className={'exam-timer' + (left !== null && left < 300000 ? ' low' : left !== null && left < 600000 ? ' warn' : '')}
-          role="timer" aria-live="off" aria-label="Sisa waktu pengerjaan">
-          {fmtDuration((left || 0) / 1000)}
-        </span>
-        <span className="sr-only" aria-live="assertive">
-          {left !== null && [600000, 300000, 60000].includes(left) ? `Sisa waktu ${fmtDuration(left / 1000)}` : ''}
-        </span>
-        <div className="e-tools">
-          <div className="text-ctrl" aria-label="Ukuran teks soal">
-            <button aria-label="A- perkecil teks" onClick={() => setScale((v) => Math.max(0.9, +(v - 0.1).toFixed(1)))}>A-</button>
-            <span>{Math.round(scale * 100)}%</span>
-            <button aria-label="A+ perbesar teks" onClick={() => setScale((v) => Math.min(1.3, +(v + 0.1).toFixed(1)))}>A+</button>
+        <div className="e-center">
+          <span className={'exam-timer' + (left !== null && left < 300000 ? ' low' : left !== null && left < 600000 ? ' warn' : '')}
+            role="timer" aria-live="off" aria-label="Sisa waktu pengerjaan">
+            {fmtDuration((left || 0) / 1000)}
+          </span>
+          <span className="sr-only" aria-live="assertive">
+            {left !== null && [600000, 300000, 60000].includes(left) ? `Sisa waktu ${fmtDuration(left / 1000)}` : ''}
+          </span>
+        </div>
+        <div className="e-right">
+          <div className="text-ctrl" role="group" aria-label="Ukuran teks soal">
+            <button type="button" aria-label="Perkecil ukuran teks" title="Perkecil teks" onClick={() => setScale((v) => Math.max(0.9, +(v - 0.1).toFixed(1)))}>A-</button>
+            <span aria-live="polite" aria-label={`Ukuran teks ${Math.round(scale * 100)} persen`}>{Math.round(scale * 100)}%</span>
+            <button type="button" aria-label="Perbesar ukuran teks" title="Perbesar teks" onClick={() => setScale((v) => Math.min(1.3, +(v + 0.1).toFixed(1)))}>A+</button>
           </div>
           <ThemeToggle />
-          <span className="profile-pill"><span className="avatar" aria-hidden="true">S</span> Siswa</span>
+          <span className="profile-pill" title={studentName}><span className="avatar" aria-hidden="true">{initials}</span>{studentName}</span>
         </div>
       </header>
 
@@ -311,37 +336,50 @@ export default function AttemptPage() {
             <span className="q-no">SOAL {idx + 1} / {questions.length}</span>
             <Badge tone="muted">{QUESTION_TYPE_LABEL[q.type]}</Badge>
             <Badge tone="brand">{q.points} poin</Badge>
+            {answers[q.id]?.flagged && <Badge tone="warn"><Icon name="flag" size={11} /> Ragu-ragu</Badge>}
           </div>
           <div className="exam-question" dangerouslySetInnerHTML={{ __html: sanitizeHtml(q.body_html) }} />
+          <span className="sr-only" aria-live="polite">Soal {idx + 1} dari {questions.length}</span>
         </section>
         <aside className="exam-options" aria-label="Jawaban dan peta soal">
           <div className="exam-options-title">
             <span>Pilih jawaban</span>
-            {(q.type === 'mcq' || q.type === 'mcq_complex') && <span><kbd className="kb">A–E</kbd> / <kbd className="kb">1–5</kbd></span>}
+            {(q.type === 'mcq' || q.type === 'mcq_complex') && <span className="kbd-hint"><kbd className="kb">A–E</kbd> / <kbd className="kb">1–5</kbd></span>}
           </div>
           <QuestionInput q={q} value={answers[q.id]?.payload} onAnswer={(p) => setAnswer(q.id, p)} />
-          <div className="exam-map">
-            <div className="exam-options-title"><span>Peta soal</span><span className="mono">{answeredCount}/{questions.length}</span></div>
+          <div className={'exam-map' + (mapOpen ? '' : ' closed')}>
+            <div className="exam-map-head">
+              <button type="button" className="exam-map-toggle" aria-expanded={mapOpen} aria-controls="qmap-grid" onClick={() => setMapOpen((v) => !v)}>
+                <Icon name="chevron-right" /> Peta soal
+              </button>
+              <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>{answeredCount}/{questions.length} terjawab</span>
+            </div>
             {questionMap}
           </div>
         </aside>
       </div>
 
       <footer className="exam-actionbar">
-        <Button variant="ghost" aria-label="Soal sebelumnya" disabled={idx === 0} onClick={() => setIdx(idx - 1)}>
-          <Icon name="chevron-left" /><span className="long">Sebelumnya</span>
-        </Button>
-        <button className={'flag-toggle' + (answers[q.id]?.flagged ? ' on' : '')} aria-pressed={!!answers[q.id]?.flagged}
-          aria-label={answers[q.id]?.flagged ? 'Ragu-ragu R — batalkan tanda soal ini' : 'Ragu-ragu R — tandai soal ini'}
-          onClick={() => toggleFlag(q.id)}>
-          <span className="box" aria-hidden="true">{answers[q.id]?.flagged ? '✓' : ''}</span>
-          <span className="label">Ragu-ragu <kbd className="kb">R</kbd></span>
-        </button>
-        <Button variant="ghost" aria-label="Buka peta soal" onClick={() => setShowNav(true)}><Icon name="list" /><span className="long">Peta</span></Button>
-        <div className="spacer" />
-        {isLast
-          ? <Button aria-label="Selesai — selesaikan ujian" onClick={() => nav(`/attempt/${id}/review`)}><Icon name="check" /><span className="long">Selesaikan Ujian</span><span className="short">Selesai</span></Button>
-          : <Button aria-label="Lanjut ke soal selanjutnya" onClick={() => setIdx(idx + 1)}><span className="long">Selanjutnya</span><span className="short">Lanjut</span><Icon name="chevron-right" /></Button>}
+        <div className="ab-left">
+          <Button variant="ghost" aria-label="Soal sebelumnya" disabled={idx === 0} onClick={() => setIdx(idx - 1)}>
+            <Icon name="chevron-left" /><span className="long">Soal sebelumnya</span>
+          </Button>
+          <Button variant="ghost" className="map-btn" aria-label="Buka peta soal" onClick={() => setShowNav(true)}><Icon name="list" /><span className="long">Peta</span></Button>
+        </div>
+        <div className="ab-center">
+          <button type="button" className={'flag-toggle' + (answers[q.id]?.flagged ? ' on' : '')} aria-pressed={!!answers[q.id]?.flagged}
+            aria-label={answers[q.id]?.flagged ? 'Ragu-ragu R — batalkan tanda soal ini' : 'Ragu-ragu R — tandai soal ini'}
+            onClick={() => toggleFlag(q.id)}>
+            <span className="box" aria-hidden="true">{answers[q.id]?.flagged ? <Icon name="check" size={11} /> : null}</span>
+            <Icon name="flag" size={15} className="flag-ic" />
+            <span className="label">Ragu-ragu <kbd className="kb">R</kbd></span>
+          </button>
+        </div>
+        <div className="ab-right">
+          {isLast
+            ? <Button aria-label="Selesai — selesaikan ujian" onClick={() => nav(`/attempt/${id}/review`)}><Icon name="check" /><span className="long">Selesaikan Ujian</span><span className="short">Selesai</span></Button>
+            : <Button aria-label="Lanjut ke soal selanjutnya" onClick={() => setIdx(idx + 1)}><span className="long">Soal Selanjutnya</span><span className="short">Lanjut</span><Icon name="chevron-right" /></Button>}
+        </div>
       </footer>
 
       <BottomSheet open={showNav} onClose={() => setShowNav(false)} title="Peta Soal">

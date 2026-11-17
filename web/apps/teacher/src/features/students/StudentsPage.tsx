@@ -1,22 +1,53 @@
-import React, { useRef, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { api, useApiQuery, apiDownload } from '@flowcbt/api-client';
-import { Button, Card, Modal, useToast, Badge, Input, SkeletonTableRows, PageHeader, EmptyState, Icon } from '@flowcbt/ui';
-import { API_BASE } from '@flowcbt/api-client';
+import { api, useApiQuery, apiDownload, getAccessToken, API_BASE } from '@flowcbt/api-client';
+import {
+  Button, Modal, useToast, Badge, Input, SkeletonTableRows, PageHeader, EmptyState, Icon,
+  DataTableToolbar, SortTh, type SortState,
+} from '@flowcbt/ui';
+import { statusLabel, statusTone } from '@flowcbt/shared';
 
-// Manajemen siswa (FR-3.2/3.3/3.4): tabel→kartu di mobile, import 3 langkah (template→preview→commit, AC-10), export.
+// Manajemen siswa (FR-3.2/3.3/3.4): tabel padat, import 3 langkah, export, pindah kelas massal.
 export default function StudentsPage() {
   const toast = useToast();
   const { data: students, refetch, error: errStudents, isLoading: lStudents } = useApiQuery<any[]>(['students'], '/students?guests=1');
   const { data: classes } = useApiQuery<any[]>(['classes'], '/classes');
   const [q, setQ] = useState('');
   const [classFilter, setClassFilter] = useState('');
+  const [typeFilter, setTypeFilter] = useState('');
   const [importOpen, setImportOpen] = useState(false);
   const [preview, setPreview] = useState<any>(null);
   const [jobId, setJobId] = useState('');
   const fileRef = useRef<HTMLInputElement>(null);
   const [credModal, setCredModal] = useState<{ name: string; username: string; password: string } | null>(null);
   const [resetting, setResetting] = useState<Record<string, boolean>>({});
+  const [selected, setSelected] = useState<string[]>([]);
+  const [sort, setSort] = useState<SortState>({ col: 'name', dir: 'asc' });
+  const [moveTarget, setMoveTarget] = useState('');
+
+  const onSort = (col: string) => setSort((v) => ({ col, dir: v.col === col && v.dir === 'asc' ? 'desc' : 'asc' }));
+
+  const list = useMemo(() => {
+    const needle = q.trim().toLowerCase();
+    const arr = (students || []).filter((s) => {
+      const okQ = !needle || s.name.toLowerCase().includes(needle) || (s.student_code || '').toLowerCase().includes(needle) || (s.nis || '').includes(needle);
+      const okC = !classFilter || s.class_id === classFilter;
+      const okT = !typeFilter || (typeFilter === 'guest' ? s.is_guest : !s.is_guest);
+      return okQ && okC && okT;
+    });
+    arr.sort((a, b) => {
+      const av = String(a[sort.col] ?? '').toLowerCase();
+      const bv = String(b[sort.col] ?? '').toLowerCase();
+      if (av < bv) return sort.dir === 'asc' ? -1 : 1;
+      if (av > bv) return sort.dir === 'asc' ? 1 : -1;
+      return 0;
+    });
+    return arr;
+  }, [students, q, classFilter, typeFilter, sort]);
+
+  const allSelected = list.length > 0 && list.every((s) => selected.includes(s.id));
+  const toggleAll = (checked: boolean) => setSelected(checked ? list.map((s) => s.id) : []);
+  const toggleOne = (id: string, checked: boolean) => setSelected((v) => (checked ? [...v, id] : v.filter((x) => x !== id)));
 
   const doResetPassword = async (s: any) => {
     setResetting((v) => ({ ...v, [s.id]: true }));
@@ -28,9 +59,14 @@ export default function StudentsPage() {
     finally { setResetting((v) => ({ ...v, [s.id]: false })); }
   };
 
-  const list = (students || []).filter((s) =>
-    (!q || s.name.toLowerCase().includes(q.toLowerCase()) || s.student_code.includes(q)) &&
-    (!classFilter || s.class_id === classFilter));
+  const doMove = async () => {
+    if (!moveTarget) return toast('Pilih kelas tujuan dulu', 'danger');
+    try {
+      const r = await api<any>('POST', '/students/move-class', { student_ids: selected, class_id: moveTarget });
+      toast(`${r.moved} siswa dipindahkan`, 'ok');
+      setSelected([]); setMoveTarget(''); refetch();
+    } catch (err: any) { toast(err.message, 'danger'); }
+  };
 
   const doPreview = async () => {
     const f = fileRef.current?.files?.[0];
@@ -38,7 +74,7 @@ export default function StudentsPage() {
     try {
       const fd = new FormData();
       fd.append('file', f);
-      const token = (await import('@flowcbt/api-client')).getAccessToken();
+      const token = getAccessToken();
       const res = await fetch(API_BASE + '/students/import/preview', { method: 'POST', headers: { Authorization: 'Bearer ' + token }, body: fd });
       const j = await res.json();
       if (!res.ok) throw new Error(j.error?.message || 'Gagal mempratinjau file');
@@ -69,32 +105,92 @@ export default function StudentsPage() {
           <Button onClick={() => setAddOpen(true)}><Icon name="plus" /> Siswa</Button>
         </>}
       />
-      <div style={{ display: 'flex', gap: 8, margin: '0 0 12px', flexWrap: 'wrap' }}>
-        <Input placeholder="Cari nama atau kode siswa…" value={q} onChange={(e) => setQ(e.target.value)} style={{ maxWidth: 260 }} />
-        <select className="input" style={{ maxWidth: 180 }} value={classFilter} onChange={(e) => setClassFilter(e.target.value)}>
+
+      <DataTableToolbar>
+        <Input placeholder="Cari nama, kode, atau NIS…" aria-label="Cari siswa" value={q} onChange={(e) => setQ(e.target.value)} />
+        <select className="input" aria-label="Filter kelas" value={classFilter} onChange={(e) => setClassFilter(e.target.value)}>
           <option value="">Semua kelas</option>
           {(classes || []).map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
         </select>
-      </div>
-      <div className="table-wrap">
-        <table className="table">
-          <thead><tr><th>Nama</th><th>Kode</th><th>Kelas</th><th>JK</th><th>Username</th><th></th></tr></thead>
-          {lStudents
-            ? <SkeletonTableRows cols={6} rows={6} />
-            : (
-            <tbody>
-            {list.map((s) => (
-              <tr key={s.id}>
-                <td><Link to={`/students/${s.id}`}><strong>{s.name}</strong></Link> {s.is_guest && <Badge tone="warn">tamu</Badge>}</td>
-                <td>{s.student_code}</td><td>{s.class_name}</td><td>{s.gender}</td><td>{s.username || '-'}</td>
-                <td><Button variant="ghost" aria-label={`Reset password ${s.name}`} disabled={!!resetting[s.id]} onClick={() => doResetPassword(s)}>{resetting[s.id] ? '…' : 'Reset pw'}</Button></td>
+        <select className="input" aria-label="Filter tipe akun" value={typeFilter} onChange={(e) => setTypeFilter(e.target.value)}>
+          <option value="">Semua tipe</option>
+          <option value="account">Akun siswa</option>
+          <option value="guest">Peserta tamu</option>
+        </select>
+        <span className="toolbar-spacer" />
+        <span className="toolbar-meta">{list.length} dari {(students || []).length} siswa</span>
+      </DataTableToolbar>
+
+      {selected.length > 0 && (
+        <div className="batch-bar" style={{ marginBottom: 8 }}>
+          <strong>{selected.length}</strong> siswa terpilih
+          <select className="input" aria-label="Kelas tujuan" value={moveTarget} onChange={(e) => setMoveTarget(e.target.value)} style={{ minWidth: 160 }}>
+            <option value="">Pindah ke kelas…</option>
+            {(classes || []).map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+          </select>
+          <Button variant="ghost" onClick={doMove} disabled={!moveTarget}><Icon name="chevron-right" /> Pindahkan</Button>
+          <span className="toolbar-spacer" />
+          <Button variant="ghost" onClick={() => setSelected([])}>Batal</Button>
+        </div>
+      )}
+
+      {errStudents && <EmptyState icon="alert" title="Gagal memuat siswa">{errStudents.message}</EmptyState>}
+
+      {!errStudents && (
+        <div className="table-wrap">
+          <table className="table">
+            <thead>
+              <tr>
+                <th style={{ width: 36 }}>
+                  <input type="checkbox" className="table-check" aria-label="Pilih semua siswa" checked={allSelected} onChange={(e) => toggleAll(e.target.checked)} />
+                </th>
+                <SortTh label="Nama" col="name" sort={sort} onSort={onSort} />
+                <SortTh label="Kode" col="student_code" sort={sort} onSort={onSort} />
+                <SortTh label="Kelas" col="class_name" sort={sort} onSort={onSort} />
+                <th>JK</th>
+                <SortTh label="Username" col="username" sort={sort} onSort={onSort} />
+                <th>Status</th>
+                <th style={{ textAlign: 'right' }}>Aksi</th>
               </tr>
-            ))}
-            {!errStudents && list.length === 0 && <tr><td colSpan={6}><EmptyState icon="students" title="Belum ada siswa">Tambahkan satu per satu, atau import dari file Excel.</EmptyState></td></tr>}
-          </tbody>
-            )}
-        </table>
-      </div>
+            </thead>
+            {lStudents
+              ? <SkeletonTableRows cols={8} rows={6} />
+              : (
+                <tbody>
+                  {list.map((s) => (
+                    <tr key={s.id} className={selected.includes(s.id) ? 'selected' : undefined}>
+                      <td className="td-check"><input type="checkbox" className="table-check" aria-label={`Pilih ${s.name}`} checked={selected.includes(s.id)} onChange={(e) => toggleOne(s.id, e.target.checked)} /></td>
+                      <td className="card-title">
+                        <Link to={`/students/${s.id}`} className="cell-strong">{s.name}</Link>
+                        {s.is_guest && <span style={{ marginLeft: 6 }}><Badge tone="warn">tamu</Badge></span>}
+                        {s.nis && <div className="card-sub mono">NIS {s.nis}</div>}
+                      </td>
+                      <td className="mono cell-muted" data-label="Kode">{s.student_code}</td>
+                      <td data-label="Kelas">{s.class_name || <span className="cell-muted">—</span>}</td>
+                      <td className="cell-muted" data-label="JK">{s.gender}</td>
+                      <td className="mono cell-muted" data-label="Username">{s.username || '—'}</td>
+                      <td data-label="Status"><Badge tone={statusTone(s.status)}>{statusLabel(s.status)}</Badge></td>
+                      <td data-label="Aksi" style={{ textAlign: 'right' }}>
+                        <Button variant="ghost" className="btn-sm" aria-label={`Reset password ${s.name}`} disabled={!!resetting[s.id]} onClick={() => doResetPassword(s)}>
+                          {resetting[s.id] ? 'Memproses…' : 'Reset pw'}
+                        </Button>
+                      </td>
+                    </tr>
+                  ))}
+                  {list.length === 0 && (
+                    <tr>
+                      <td colSpan={8}>
+                        <EmptyState icon="students" title={q || classFilter || typeFilter ? 'Tidak ada siswa yang cocok' : 'Belum ada siswa'}>
+                          {q || classFilter || typeFilter ? 'Ubah kata kunci atau filter.' : 'Tambahkan satu per satu, atau import dari file Excel.'}
+                        </EmptyState>
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              )}
+          </table>
+        </div>
+      )}
 
       <Modal open={importOpen} onClose={() => { setImportOpen(false); setPreview(null); }} title="Import siswa (3 langkah)">
         <div style={{ display: 'grid', gap: 10 }}>

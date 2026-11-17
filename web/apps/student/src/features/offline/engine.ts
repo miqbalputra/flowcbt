@@ -57,13 +57,19 @@ export async function drainOutbox(
 ): Promise<number> {
   const events = (await store.getAll(attemptId)).sort((a, b) => a.seq - b.seq);
   if (events.length === 0) return 0;
-  const res = await sendBatch(attemptId, events);
+  const res = await sendBatch(attemptId, toWireEvents(events));
   const ackedIds = new Set((res.acked || []).map((a) => a.client_event_id));
   const toDelete = events.filter((e) => ackedIds.has(e.client_event_id)).map((e) => e.client_event_id);
   if (toDelete.length) await store.deleteMany(toDelete);
   const left = events.length - toDelete.length;
   onProgress?.(left);
   return toDelete.length;
+}
+
+// Baris outbox menyimpan attemptId untuk indeks IndexedDB; API menolak field asing
+// (DisallowUnknownFields), jadi kirim hanya field protokol sync.
+export function toWireEvents(events: (SyncEvent & { attemptId?: string })[]): SyncEvent[] {
+  return events.map(({ attemptId: _attemptId, ...ev }) => ev as SyncEvent);
 }
 
 // Status koneksi untuk indikator (FR-7.7).
