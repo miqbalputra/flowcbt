@@ -1,6 +1,18 @@
-node_modules/
-dist/
+# Data
+backend/data/
+frontend/dist/
+dev-dist/
 *.log
+.env
+.env.local
+
+# Go
+backend/tmp/
+*.test
+*.out
+
+# Node
+node_modules/
 *.tsbuildinfo
 # Jangan commit secret apa pun
 .env
@@ -15,3 +27,26 @@ dist/
 data/
 backend/data/
 repo/data/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Binary hasil go build
+backend/api
+backend/probe
+backend/seed
+backend/worker
+*.exe
+
+# Python
+__pycache__/
+*.pyc
+
+# snapshot lokal (bukan bagian proyek)
+.snapshot-chunk-*.json
+.snapshot-push*-part*.json
+
+# Ikon PNG digenerate via scripts/make-icons.sh (binary tidak disimpan di git)
+frontend/public/pwa-*.png
+backend/public/pwa-*.png

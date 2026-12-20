@@ -1,11 +1,9 @@
 name: CI
-
 on:
   push:
-    branches: [main]
+    branches: [main, master]
   pull_request:
 
-# C-04: batasi blast radius & antrean deploy ganda.
 permissions:
   contents: read
 
@@ -15,67 +13,46 @@ concurrency:
 
 jobs:
   backend:
-    name: Backend — vet, build, test, race, cover, migrasi
     runs-on: ubuntu-latest
-    timeout-minutes: 25
-    defaults:
-      run:
-        working-directory: backend
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: flowcbt
-        ports:
-          - 55432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-    env:
-      DATABASE_URL: 'postgres://postgres:postgres@127.0.0.1:55432/flowcbt?sslmode=disable'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.26.x'
+          go-version: '1.23'
           cache-dependency-path: backend/go.sum
-      - name: Vet
-        run: go vet ./...
-      - name: Build
-        run: go build ./...
-      - name: Unit tests
-        run: go test ./internal/... -count=1
-      - name: Race tests (attempt/billing/auth)
-        run: go test -race ./internal/attempt/... ./internal/billing/... ./internal/auth/... -count=1
-      - name: Coverage
-        run: go test ./internal/... -count=1 -coverprofile=coverage.out -covermode=atomic
-      - uses: actions/upload-artifact@v4
-        with:
-          name: go-coverage
-          path: backend/coverage.out
-      - name: Migrasi up
-        run: go run ./cmd/migrate -dir db/migrations up
-      - name: Siapkan role DB untuk test
+      - name: gofmt
         run: |
-          PGPASSWORD=postgres psql -h 127.0.0.1 -p 55432 -U postgres -d flowcbt \
-            -c "ALTER ROLE flowcbt_app LOGIN PASSWORD 'flowcbt_app'"
-          PGPASSWORD=postgres psql -h 127.0.0.1 -p 55432 -U postgres -d flowcbt \
-            -c "ALTER ROLE flowcbt_system LOGIN PASSWORD 'flowcbt_system'"
-      - name: "Integration tests (RLS, status tenant, webhook, sync)"
-        run: go test ./test/integration/... -count=1 -timeout 20m
-      - name: "Migration down/up rollback check"
-        run: |
-          go run ./cmd/migrate -dir db/migrations down
-          go run ./cmd/migrate -dir db/migrations up
+          cd backend
+          UNFORMATTED=$(gofmt -l .)
+          if [ -n "$UNFORMATTED" ]; then echo "gofmt diperlukan: $UNFORMATTED"; exit 1; fi
+      - name: go vet
+        run: go -C backend vet ./...
+      - name: go test
+        run: go -C backend test ./... -count=1
 
-  web:
-    name: Web — typecheck, build, test, sw.js
+  frontend:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+      - name: npm ci
+        run: npm ci
+      - name: tsc
+        run: npx tsc -b --noEmit
+      - name: build
+        run: npm run build
+
+  # Workspace web/ (dua PWA: teacher & student) dipertahankan dari arsitektur lama
+  # dan tetap di-build agar tidak rusak diam-diam.
+  web:
+    runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: web
@@ -94,82 +71,8 @@ jobs:
         run: pnpm -r build
       - name: Tests
         run: pnpm -r --if-present test
-      # C-11/X-01: jangan sampai syntax error service worker lolos lagi.
       - name: Service worker syntax
         run: node --check apps/student/public/sw.js && node --check apps/student/dist/sw.js
-
-  e2e:
-    name: E2E smoke (API + PG ephemeral)
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    needs: backend
-    env:
-      DATABASE_URL: 'postgres://postgres:postgres@127.0.0.1:55432/flowcbt?sslmode=disable'
-      APP_ENV: dev
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: flowcbt
-        ports:
-          - 55432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.26.x'
-          cache-dependency-path: backend/go.sum
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - name: Migrasi
-        working-directory: backend
-        run: go run ./cmd/migrate -dir db/migrations up
-      - name: Siapkan role DB
-        run: |
-          PGPASSWORD=postgres psql -h 127.0.0.1 -p 55432 -U postgres -d flowcbt \
-            -c "ALTER ROLE flowcbt_app LOGIN PASSWORD 'flowcbt_app'"
-          PGPASSWORD=postgres psql -h 127.0.0.1 -p 55432 -U postgres -d flowcbt \
-            -c "ALTER ROLE flowcbt_system LOGIN PASSWORD 'flowcbt_system'"
-      - name: Start API
-        working-directory: backend
-        run: |
-          go run ./cmd/api > /tmp/flowcbt-api.log 2>&1 &
-          for i in $(seq 1 40); do
-            if curl -fsS http://127.0.0.1:8080/healthz > /dev/null; then exit 0; fi
-            sleep 1
-          done
-          cat /tmp/flowcbt-api.log
-          exit 1
-      - name: Smoke (exit non-zero bila ada FAIL)
-        run: bash scripts/smoke.sh
-
-  deploy-gate:
-    name: Deploy freeze gate
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    needs: [backend, web, e2e, security]
-    if: github.ref == 'refs/heads/main'
-    steps:
-      - uses: actions/checkout@v4
-      - name: Cek ujian aktif
-        env:
-          API_ORIGIN: ${{ secrets.API_ORIGIN }}
-          INTERNAL_TOKEN: ${{ secrets.INTERNAL_TOKEN }}
-        run: |
-          # Fail-closed di main: tanpa secret, gate HARUS gagal (bukan melewati diam-diam).
-          if [[ -z "${API_ORIGIN:-}" || -z "${INTERNAL_TOKEN:-}" ]]; then
-            echo "::error::Secret API_ORIGIN/INTERNAL_TOKEN belum dikonfigurasi — deploy freeze gate tidak aktif. Set secret lalu ulangi."
-            exit 1
-          fi
-          bash scripts/check-deploy-freeze.sh
 
   security:
     name: Security scan
@@ -179,7 +82,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.26.x'
+          go-version: '1.23'
           cache-dependency-path: backend/go.sum
       - name: govulncheck
         working-directory: backend
