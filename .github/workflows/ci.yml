@@ -67,6 +67,8 @@ jobs:
         run: corepack enable && pnpm --version
       - name: Install
         run: pnpm install --frozen-lockfile
+      - name: Generate PWA icons (base64 → PNG)
+        run: sh scripts/make-icons.sh
       - name: Build (tsc + vite kedua app)
         run: pnpm -r build
       - name: Tests

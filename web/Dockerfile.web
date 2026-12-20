@@ -8,6 +8,9 @@ WORKDIR /src
 COPY pnpm-lock.yaml pnpm-workspace.yaml package.json ./
 COPY packages packages
 COPY apps apps
+COPY scripts scripts
+# ikon PNG PWA tidak di-commit (base64 di scripts/icons.b64.txt) — generate dulu
+RUN sh scripts/make-icons.sh
 RUN pnpm install --frozen-lockfile
 # build-time env: API base same-origin; override saat build bila arsitektur beda
 ENV VITE_API_BASE=/api/v1

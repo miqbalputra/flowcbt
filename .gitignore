@@ -55,3 +55,6 @@ backend/public/pwa-*.png
 web/apps/*/dist/
 web/e2e/playwright-report/
 web/e2e/test-results/
+
+# Ikon PWA web/ digenerate via web/scripts/make-icons.sh
+web/apps/*/public/icon-*.png
