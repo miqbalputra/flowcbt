@@ -29,9 +29,18 @@ Platform ujian berbasis komputer untuk sekolah/lembaga dari jenjang apa pun: gur
 ├── docs/               # PROGRESS.md, konvensi
 ├── scripts/            # make-icons.sh (restore ikon PWA)
 ├── tests/              # smoke_e2e.py (53 asersi: AC-1..AC-12 + SSE + PDF)
+├── web/                # workspace pnpm lama: dua PWA (apps/teacher, apps/student)
+│                       #   — masih di-build di CI job `web`; lihat legacy/README.md
+├── legacy/             # arsip kode arsitektur lama sebelum restructure
+│                       #   (tidak ikut build; referensi porting fix ke arsitektur baru)
 ├── CONVENTIONS.md      # Konvensi wajib kode (RLS, modul, grading)
 └── PRD_FlowCBT.md      # Product Requirements Document v1.2
 ```
+
+> **Catatan:** `web/` (PWA teacher/student) dan `legacy/` adalah warisan arsitektur
+> lama yang tetap di-push agar tidak hilang. Aplikasi produksi saat ini dibangun dari
+> `backend/` + `frontend/`. Fix keamanan/UX yang ada di `legacy/` perlu di-port
+> ke arsitektur baru secara bertahap — lihat `legacy/README.md`.
 
 ## Menjalankan Lingkungan Pengembangan
 

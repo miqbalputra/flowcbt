@@ -14,6 +14,19 @@ backend/tmp/
 # Node
 node_modules/
 *.tsbuildinfo
+# Jangan commit secret apa pun
+.env
+.env.*
+!.env.production
+!.env.example
+*.pem
+*.key
+*.dump
+
+# data runtime lokal (storage dev, dump)
+data/
+backend/data/
+repo/data/
 
 # OS
 .DS_Store
@@ -22,11 +35,9 @@ Thumbs.db
 # Binary hasil go build
 backend/api
 backend/probe
-*.exe
-
-# Binary hasil go build (seeder & worker)
 backend/seed
 backend/worker
+*.exe
 
 # Python
 __pycache__/
@@ -39,3 +50,11 @@ __pycache__/
 # Ikon PNG digenerate via scripts/make-icons.sh (binary tidak disimpan di git)
 frontend/public/pwa-*.png
 backend/public/pwa-*.png
+
+# Build output web/
+web/apps/*/dist/
+web/e2e/playwright-report/
+web/e2e/test-results/
+
+# Ikon PWA web/ digenerate via web/scripts/make-icons.sh
+web/apps/*/public/icon-*.png

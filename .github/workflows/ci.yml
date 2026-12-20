@@ -4,6 +4,13 @@ on:
     branches: [main, master]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   backend:
     runs-on: ubuntu-latest
@@ -41,3 +48,58 @@ jobs:
         run: npx tsc -b --noEmit
       - name: build
         run: npm run build
+
+  # Workspace web/ (dua PWA: teacher & student) dipertahankan dari arsitektur lama
+  # dan tetap di-build agar tidak rusak diam-diam.
+  web:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: Enable pnpm
+        run: corepack enable && pnpm --version
+      - name: Install
+        run: pnpm install --frozen-lockfile
+      - name: Generate PWA icons (base64 → PNG)
+        run: sh scripts/make-icons.sh
+      - name: Build (tsc + vite kedua app)
+        run: pnpm -r build
+      - name: Tests
+        run: pnpm -r --if-present test
+      - name: Service worker syntax
+        run: node --check apps/student/public/sw.js && node --check apps/student/dist/sw.js
+
+  security:
+    name: Security scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+          cache-dependency-path: backend/go.sum
+      - name: govulncheck
+        working-directory: backend
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          govulncheck ./...
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: pnpm audit
+        working-directory: web
+        run: corepack enable && pnpm install --frozen-lockfile && pnpm audit --audit-level=high
+      - name: gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
