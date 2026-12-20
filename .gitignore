@@ -50,3 +50,8 @@ __pycache__/
 # Ikon PNG digenerate via scripts/make-icons.sh (binary tidak disimpan di git)
 frontend/public/pwa-*.png
 backend/public/pwa-*.png
+
+# Build output web/
+web/apps/*/dist/
+web/e2e/playwright-report/
+web/e2e/test-results/
