@@ -11,13 +11,20 @@ export default function QuestionSetEditorPage() {
   const { data: set } = useApiQuery<any>(['qs-' + id], `/question-sets/${id}`);
   const { data: questions, refetch } = useApiQuery<Question[]>(['qs-q-' + id], `/question-sets/${id}/questions`);
   const [edit, setEdit] = useState<any>(null); // soal yang sedang diedit
+  const [editDirty, setEditDirty] = useState(false); // ada perubahan belum disimpan
+  const [confirmClose, setConfirmClose] = useState(false);
   const [showImport, setShowImport] = useState(false);
+
+  const openEdit = (q: any) => { setEditDirty(false); setEdit(q); };
+  // Tutup modal: bila ada perubahan belum disimpan, minta konfirmasi (anti kehilangan data).
+  const closeEdit = () => { if (editDirty) setConfirmClose(true); else setEdit(null); };
 
   const saveQuestion = async (q: any) => {
     try {
       if (q.id) await api('PUT', `/questions/${q.id}`, q);
       else await api('POST', `/question-sets/${id}/questions`, q);
       toast('Tersimpan (autosave)', 'ok');
+      setEditDirty(false);
       setEdit(null);
       refetch();
     } catch (err: any) { toast(err.message, 'danger'); }
@@ -47,7 +54,7 @@ export default function QuestionSetEditorPage() {
           <Button variant="ghost" onClick={() => setShowImport(true)}>Import xlsx</Button>
           <Button variant="ghost" onClick={() => apiDownload(`/question-sets/${id}/export`, 'paket-soal.xlsx').catch((err) => toast(err.message, 'danger'))}>Export xlsx</Button>
           <Button onClick={publish} disabled={set?.status === 'published'}>Publish</Button>
-          <Button onClick={() => setEdit({ type: 'mcq', body_html: '', options_json: [{ id: 'A', html: '' }, { id: 'B', html: '' }], answer_key_json: { correct: 'A' }, points: 1, scoring_mode: 'all_or_nothing', partial_wrong_penalty: true, shuffle_options: true, media_ids: [] })}>+ Soal</Button>
+          <Button onClick={() => openEdit({ type: 'mcq', body_html: '', options_json: [{ id: 'A', html: '' }, { id: 'B', html: '' }], answer_key_json: { correct: 'A' }, points: 1, scoring_mode: 'all_or_nothing', partial_wrong_penalty: true, shuffle_options: true, media_ids: [] })}>+ Soal</Button>
         </div>
       </div>
 
@@ -60,7 +67,7 @@ export default function QuestionSetEditorPage() {
                 <div dangerouslySetInnerHTML={{ __html: sanitizeHtml(q.body_html) }} style={{ marginTop: 4 }} />
               </div>
               <div style={{ display: 'flex', gap: 6 }}>
-                <Button variant="ghost" onClick={() => setEdit({ ...q })}>Edit</Button>
+                <Button variant="ghost" onClick={() => openEdit({ ...q })}>Edit</Button>
                 <Button variant="danger" aria-label={`Hapus soal nomor ${q.order_no}`} onClick={() => setToDelete(q.id)}>Hapus</Button>
               </div>
             </div>
@@ -69,9 +76,18 @@ export default function QuestionSetEditorPage() {
         {(questions || []).length === 0 && <Card>Belum ada soal — klik “+ Soal”.</Card>}
       </div>
 
-      <Modal open={!!edit} onClose={() => setEdit(null)} title={edit?.id ? 'Edit soal' : 'Soal baru'}>
-        {edit && <QuestionForm q={edit} onSave={saveQuestion} onCancel={() => setEdit(null)} />}
+      <Modal open={!!edit} onClose={closeEdit} title={edit?.id ? 'Edit soal' : 'Soal baru'}>
+        {edit && <QuestionForm q={edit} onDirtyChange={setEditDirty} onSave={saveQuestion} onCancel={closeEdit} />}
       </Modal>
+      {confirmClose && (
+        <Modal open onClose={() => setConfirmClose(false)} title="Buang perubahan?">
+          <p>Perubahan pada soal ini belum disimpan. Keluar tanpa menyimpan?</p>
+          <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', marginTop: 14 }}>
+            <Button variant="ghost" onClick={() => setConfirmClose(false)}>Lanjutkan edit</Button>
+            <Button variant="danger" onClick={() => { setConfirmClose(false); setEditDirty(false); setEdit(null); }}>Ya, buang</Button>
+          </div>
+        </Modal>
+      )}
       <Modal open={showImport} onClose={() => setShowImport(false)} title="Import soal dari template xlsx">
         <ImportForm setId={id!} onDone={() => { setShowImport(false); refetch(); }} />
       </Modal>
@@ -111,9 +127,13 @@ function ImportForm({ setId, onDone }: { setId: string; onDone: () => void }) {
 }
 
 // Form soal per tipe (FR-4.3/4.4).
-function QuestionForm({ q, onSave, onCancel }: { q: any; onSave: (q: any) => void; onCancel: () => void }) {
+function QuestionForm({ q, onSave, onCancel, onDirtyChange }: { q: any; onSave: (q: any) => void; onCancel: () => void; onDirtyChange?: (dirty: boolean) => void }) {
   const [form, setForm] = useState<any>(q);
   const set = (k: string, v: any) => setForm({ ...form, [k]: v });
+  // tandai dirty agar modal menanyakan konfirmasi sebelum ditutup
+  useEffect(() => {
+    onDirtyChange?.(JSON.stringify(form) !== JSON.stringify(q));
+  }, [form]);
   const types: QuestionType[] = ['mcq', 'mcq_complex', 'matching', 'short_answer', 'essay'];
 
   const opts = Array.isArray(form.options_json) ? form.options_json : [];

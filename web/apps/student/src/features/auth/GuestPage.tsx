@@ -47,7 +47,7 @@ export default function GuestPage() {
           </label>
           <label className="field">
             <span>Token ujian</span>
-            <Input required value={form.token} onChange={(e) => setForm({ ...form, token: e.target.value.toUpperCase() })} placeholder="6 huruf/angka" style={{ letterSpacing: '0.2em', fontWeight: 650, textAlign: 'center' }} />
+            <Input required value={form.token} onChange={(e) => setForm({ ...form, token: e.target.value.toUpperCase() })} placeholder="10 karakter" style={{ letterSpacing: '0.2em', fontWeight: 650, textAlign: 'center' }} />
           </label>
           <label className="field">
             <span>Nama lengkap</span>
@@ -65,7 +65,7 @@ export default function GuestPage() {
             <Input required value={form.class_name} onChange={(e) => setForm({ ...form, class_name: e.target.value })} placeholder="cth. IX A" />
           </label>
           <label className="field">
-            <span>NIS <em style={{ fontStyle: 'normal', color: 'var(--text-muted)' }}>(bila diminta guru)</em></span>
+            <span>NIS <em style={{ fontStyle: 'normal', color: 'var(--text-muted)' }}>(wajib bila Anda siswa terdaftar — mencegah login atas nama orang lain)</em></span>
             <Input value={form.nis} onChange={(e) => setForm({ ...form, nis: e.target.value })} />
           </label>
           <Button type="submit" disabled={busy}>

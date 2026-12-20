@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/subtle"
 	"log/slog"
-	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -12,6 +11,7 @@ import (
 
 	"flowcbt/backend/internal/admin"
 	"flowcbt/backend/internal/attempt"
+	"flowcbt/backend/internal/authz"
 	"flowcbt/backend/internal/audit"
 	"flowcbt/backend/internal/auth"
 	"flowcbt/backend/internal/billing"
@@ -140,7 +140,7 @@ func NewDeps(cfg platform.Config, log *slog.Logger) *Deps {
 	attemptSvc.OnLiveChange = func(ctx context.Context, tenantID, examID string) {
 		reportSvc.PublishLive(tenantID, examID)
 	}
-	adminSvc := &admin.Service{DB: db, Clock: clock}
+	adminSvc := &admin.Service{DB: db, Clock: clock, Audit: aud}
 	retentionSvc := &retention.Service{DB: db, Audit: aud, Mailer: mailer, Storage: storage, Log: log, Clock: clock}
 
 	return &Deps{
@@ -198,7 +198,8 @@ func Router(d *Deps) http.Handler {
 		httpx.WriteJSON(w, http.StatusOK, map[string]any{"status": "ok", "time": d.Clock.Now()})
 	})
 	// C-05: exposition Prometheus (counter/gauge ringan, tanpa dependency).
-	r.Get("/metrics", func(w http.ResponseWriter, r *http.Request) {
+	// Bila INTERNAL_TOKEN di-set (selalu di produksi), endpoint ini juga diproteksi.
+	r.Get("/metrics", d.internalHandler(func(w http.ResponseWriter, r *http.Request) {
 		if d.Metrics == nil {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
@@ -207,7 +208,7 @@ func Router(d *Deps) http.Handler {
 			d.Metrics.Set("sse_dropped_total", float64(d.Hub.DroppedCount()))
 		}
 		d.Metrics.Handler()(w, r)
-	})
+	}))
 	// /healthz dipertahankan sebagai alias liveness untuk konfigurasi lama.
 	r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteJSON(w, http.StatusOK, map[string]any{"status": "ok", "time": d.Clock.Now()})
@@ -245,8 +246,17 @@ func Router(d *Deps) http.Handler {
 			r.Use(httpx.AuthN())
 			r.Use(httpx.RequireTenant())
 			r.Use(httpx.RequireRole("owner", "teacher"))
+			r.Use(authz.Middleware(d.DB)) // scope kelas guru (teacher_class_assignments)
 			d.Classroom.Routes(r)
 			d.Student.Routes(r)
+			// Kelola guru hanya untuk owner (least privilege)
+			r.Route("/teachers", func(r chi.Router) {
+				r.Use(httpx.RequireRole("owner"))
+				r.Get("/", d.Auth.ListTeachersHandler())
+				r.Post("/invite", d.Auth.InviteTeacherHandler())
+				r.Put("/{id}/classes", d.Auth.SetTeacherClassesHandler())
+				r.Post("/{id}/disable", d.Auth.DisableTeacherHandler())
+			})
 			d.QuestionBank.Routes(r)
 			d.Report.Routes(r)
 			d.Billing.RoutesAuthed(r)
@@ -270,6 +280,7 @@ func Router(d *Deps) http.Handler {
 			r.Group(func(r chi.Router) {
 				r.Use(httpx.RequireTenant())
 				r.Use(httpx.RequireRole("owner", "teacher"))
+				r.Use(authz.Middleware(d.DB))
 				d.Exam.Routes(r)
 				r.Post("/{id}/regrade", d.AttemptRegrade)
 				r.Get("/{id}/attempts", d.Report.AttemptsHandler())
@@ -293,6 +304,7 @@ func Router(d *Deps) http.Handler {
 			r.Group(func(r chi.Router) {
 				r.Use(httpx.RequireTenant())
 				r.Use(httpx.RequireRole("owner", "teacher"))
+				r.Use(authz.Middleware(d.DB))
 				r.Get("/{id}/grading", d.AttemptGrading)
 				r.Put("/{id}/answers/{qid}/score", d.AttemptPutScore)
 				r.Put("/{id}/cheating-decision", d.AttemptCheatingDecision)
@@ -350,33 +362,24 @@ func rateLimitByPath(rl platform.RateLimiter) func(http.Handler) http.Handler {
 	}
 }
 
-// clientIP mempercayai X-Forwarded-For hanya untuk hop pertama (dari proxy internal).
+// clientIP: kunci rate-limit memakai hop X-Forwarded-For TERAKHIR hanya bila
+// RemoteAddr adalah proxy privat tepercaya; koneksi publik langsung memakai
+// RemoteAddr (XFF dari klien tidak dipercaya — anti-spoof).
 func clientIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		if i := strings.IndexByte(xff, ','); i >= 0 {
-			xff = xff[:i]
-		}
-		if ip := strings.TrimSpace(xff); ip != "" {
-			return ip
-		}
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err == nil {
-		return host
-	}
-	return r.RemoteAddr
+	return httpx.ClientIP(r)
 }
 
-// internalHandler memproteksi endpoint /internal/*: di produksi wajib bearer INTERNAL_TOKEN
-// (dipakai deploy freeze Coolify — PRD 18.7); di dev tanpa token tidak boleh di prod.
+// internalHandler memproteksi endpoint /internal/* dan /metrics: selama INTERNAL_TOKEN
+// di-set (wajib di produksi, dipakai deploy freeze Coolify — PRD 18.7), wajib bearer token.
+// Tanpa token terkonfigurasi (dev murni), endpoint tetap terbuka.
 func (d *Deps) internalHandler(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if d.Cfg.Env == "production" {
+		if d.Cfg.InternalToken != "" {
 			got := ""
 			if h := r.Header.Get("Authorization"); len(h) > 7 && h[:7] == "Bearer " {
 				got = h[7:]
 			}
-			if d.Cfg.InternalToken == "" || subtle.ConstantTimeCompare([]byte(got), []byte(d.Cfg.InternalToken)) != 1 {
+			if subtle.ConstantTimeCompare([]byte(got), []byte(d.Cfg.InternalToken)) != 1 {
 				d.Log.Warn("internal endpoint diakses tanpa token valid", "ip", r.RemoteAddr)
 				httpx.WriteError(w, httpx.Unauthorized("token internal tidak valid"))
 				return

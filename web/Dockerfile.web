@@ -14,8 +14,10 @@ ENV VITE_API_BASE=/api/v1
 RUN pnpm -r build
 
 FROM nginx:1.27-alpine
-COPY apps/teacher/dist /usr/share/nginx/html
-COPY apps/student/dist /usr/share/nginx/html/exam
+# P0: ambil hasil build dari stage 'build' (bukan dari context — dist di context bisa
+# kedaluwarsa/absen saat clone segar di Coolify/CI).
+COPY --from=build /src/apps/teacher/dist /usr/share/nginx/html
+COPY --from=build /src/apps/student/dist /usr/share/nginx/html/exam
 # X-05/C-14: template diproses otomatis oleh /docker-entrypoint.d/20-envsubst-on-templates.sh.
 COPY nginx.conf /etc/nginx/templates/default.conf.template
 COPY nginx-security.conf /etc/nginx/conf.d/security-headers.conf

@@ -85,7 +85,7 @@ export default function StartPage() {
           <Input
             value={token}
             onChange={(e) => setToken(e.target.value.toUpperCase())}
-            placeholder="6 HURUF"
+            placeholder="10 KARAKTER"
             maxLength={12}
             autoComplete="off"
             autoCapitalize="characters"

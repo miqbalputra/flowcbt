@@ -39,16 +39,18 @@ func activatePayment(ctx context.Context, tx pgx.Tx, orderID string) error {
 		Scan(&payID, &tenantID, &planID, &purpose, &amount, &status); err != nil {
 		return httpx.NotFound("order tidak ditemukan")
 	}
-	// B-04: notifikasi settlement kedua (atau webhook dengan body berbeda) harus aman.
-	// Sudah paid → ACK tanpa mengulang kredit/langganan/invoice.
-	if status == "paid" {
-		return nil
-	}
-	if status != "pending" {
-		return httpx.NotFound("order tidak dalam status pending")
-	}
-	if _, err := tx.Exec(ctx, `UPDATE payments SET status='paid', paid_at=now() WHERE id=$1`, payID); err != nil {
+	// B-04 + anti-race: notifikasi settlement kedua (atau dua body webhook berbeda
+	// untuk order yang sama, mis. capture lalu settlement) harus meng-ACK tanpa
+	// mengulang kredit. Klaim status dengan UPDATE kondisional — baris yang sudah
+	// 'paid' oleh transaksi lain tidak akan ter-update lagi (RowsAffected=0).
+	res, err := tx.Exec(ctx,
+		`UPDATE payments SET status='paid', paid_at=now() WHERE id=$1 AND status='pending'`, payID)
+	if err != nil {
 		return err
+	}
+	if res.RowsAffected() == 0 {
+		// sudah diproses transaksi lain (atau bukan pending) → idempotent ACK
+		return nil
 	}
 	var planType string
 	var quota *int

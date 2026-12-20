@@ -1,8 +1,11 @@
 // Service Worker PWA (FR-7.1): precache aset aplikasi agar halaman ujian tetap terbuka saat offline.
 // CATATAN: file ini adalah JavaScript murni yang dijalankan browser — JANGAN memakai anotasi tipe TypeScript.
 // X-01: anotasi `(e: any)` sebelumnya membuat SyntaxError sehingga SW tidak pernah terdaftar.
-const CACHE = 'flowcbt-shell-v2';
-const SHELL = ['/', '/index.html', '/manifest.webmanifest'];
+// P0: produksi menyajikan app ini di bawah /exam/ (base vite) — semua path shell
+// harus absolut dengan prefix /exam/.
+const CACHE = 'flowcbt-shell-v3';
+const BASE = '/exam/';
+const SHELL = [BASE, BASE + 'index.html', BASE + 'manifest.webmanifest', BASE + 'favicon.svg'];
 
 self.addEventListener('install', (e) => {
   // addAll gagal seluruhnya bila salah satu resource tidak tersedia. Fallback per-URL
@@ -38,6 +41,6 @@ self.addEventListener('fetch', (e) => {
         caches.open(CACHE).then((c) => c.put(e.request, copy));
       }
       return res;
-    }).catch(() => caches.match('/index.html'))),
+    }).catch(() => caches.match(BASE + 'index.html'))),
   );
 });

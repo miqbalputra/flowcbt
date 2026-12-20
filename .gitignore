@@ -2,3 +2,16 @@ node_modules/
 dist/
 *.log
 *.tsbuildinfo
+# Jangan commit secret apa pun
+.env
+.env.*
+!.env.production
+!.env.example
+*.pem
+*.key
+*.dump
+
+# data runtime lokal (storage dev, dump)
+data/
+backend/data/
+repo/data/

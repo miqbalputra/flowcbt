@@ -175,10 +175,48 @@ func rawOrNull(b json.RawMessage) json.RawMessage {
 	return b
 }
 
+// sanitizeRichJSON membersihkan SEMUA nilai string pada kunci bernama "html"
+// (apa pun kedalamannya: opsi PG, item menjodohkan, dsb) dengan allowlist
+// bluemonday — defense-in-depth agar konten yang disajikan ke siswa tidak pernah
+// mengandung script/event handler, termasuk yang masuk lewat import.
+func sanitizeRichJSON(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 || string(raw) == "null" {
+		return raw
+	}
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return raw
+	}
+	sanitizeRichValue(v)
+	out, err := json.Marshal(v)
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
+func sanitizeRichValue(v any) {
+	switch t := v.(type) {
+	case map[string]any:
+		for k, val := range t {
+			if s, ok := val.(string); ok && strings.EqualFold(k, "html") {
+				t[k] = httpx.SanitizeHTML(s)
+				continue
+			}
+			sanitizeRichValue(val)
+		}
+	case []any:
+		for _, item := range t {
+			sanitizeRichValue(item)
+		}
+	}
+}
+
 func validateQuestion(in *QuestionDTO) error {
 	if !questionTypes[in.Type] {
 		return fmt.Errorf("tipe soal tidak dikenal: %s", in.Type)
 	}
+	in.OptionsJSON = sanitizeRichJSON(in.OptionsJSON)
 	if strings.TrimSpace(stripTags(in.BodyHTML)) == "" {
 		return fmt.Errorf("pertanyaan wajib diisi")
 	}
@@ -606,37 +644,46 @@ func (s *Service) uploadMedia(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, httpx.BadRequest(httpx.CodeValidation, "file terlalu besar (maks 10MB)"))
 		return
 	}
+	// Validasi tipe BERDASARKAN konten aktual (sniffing), bukan Content-Type dari
+	// klien; hanya gambar/audio yang diizinkan (tolak SVG/HTML → anti stored-XSS).
+	// Object key memakai nama acak + ekstensi hasil sniff (tanpa nama asli klien).
+	mime, ext, ok := platform.SniffMediaType(data, part.Header.Get("Content-Type"))
+	if !ok {
+		httpx.WriteError(w, httpx.BadRequest(httpx.CodeValidation,
+			"tipe file tidak didukung — hanya gambar (PNG/JPEG/GIF/WebP) atau audio (MP3/WAV/OGG/M4A)"))
+		return
+	}
 	kind := "image"
-	if strings.HasPrefix(part.Header.Get("Content-Type"), "audio/") {
+	if strings.HasPrefix(mime, "audio/") {
 		kind = "audio"
 	}
-	objKey := platform.TenantKey(tid, "media", part.FileName())
+	objKey := platform.SafeObjectKey(tid, "media", ext)
 	var mediaID string
 	storage := s.Media
 	if storage == nil {
 		httpx.WriteError(w, httpx.Internal(fmt.Errorf("storage belum dikonfigurasi")))
 		return
 	}
-	if err := storage.Put(r.Context(), objKey, &byteReader{data}, int64(len(data)), part.Header.Get("Content-Type")); err != nil {
-		httpx.WriteError(w, err)
-		return
-	}
+	// Kuota diperiksa + dicatat dalam satu tx dengan UPDATE kondisional pada baris
+	// tenant (anti-TOCTOU: dua upload konkuren tidak bisa sama-sama lolos cek).
+	// Object ditulis di dalam tx; bila tx gagal (rollback), object dibersihkan.
 	err = s.DB.WithTenantTx(r.Context(), tid, func(tx pgx.Tx) error {
-		// kuota penyimpanan tenant (FR 3.2)
-		var used, quota int64
-		if err := tx.QueryRow(r.Context(), `SELECT storage_used_bytes, storage_quota_bytes FROM tenants WHERE id=$1`, tid).Scan(&used, &quota); err != nil {
-			return err
+		res, qerr := tx.Exec(r.Context(),
+			`UPDATE tenants SET storage_used_bytes = storage_used_bytes + $1
+			 WHERE id=$2 AND storage_used_bytes + $1 <= storage_quota_bytes`,
+			len(data), tid)
+		if qerr != nil {
+			return qerr
 		}
-		if used+int64(len(data)) > quota {
-			return httpx.Err(httpx.CodeQuotaExceeded, "kuota penyimpanan media 1 GB terlampaui", 409)
+		if res.RowsAffected() == 0 {
+			return httpx.Err(httpx.CodeQuotaExceeded, "kuota penyimpanan terlampaui, hubungi admin untuk upgrade", 409)
 		}
-		if err := tx.QueryRow(r.Context(),
+		if perr := storage.Put(r.Context(), objKey, &byteReader{data}, int64(len(data)), mime); perr != nil {
+			return perr
+		}
+		return tx.QueryRow(r.Context(),
 			`INSERT INTO media_assets (tenant_id, kind, object_key, mime, size_bytes, created_by) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
-			tid, kind, objKey, part.Header.Get("Content-Type"), len(data), actor).Scan(&mediaID); err != nil {
-			return err
-		}
-		_, err := tx.Exec(r.Context(), `UPDATE tenants SET storage_used_bytes = storage_used_bytes + $1 WHERE id=$2`, len(data), tid)
-		return err
+			tid, kind, objKey, mime, len(data), actor).Scan(&mediaID)
 	})
 	if err != nil {
 		_ = storage.Delete(r.Context(), objKey)

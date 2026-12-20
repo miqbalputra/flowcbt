@@ -8,7 +8,10 @@ import '@flowcbt/ui/src/styles.css';
 import App from './app';
 
 if ('serviceWorker' in navigator) {
-  window.addEventListener('load', () => navigator.serviceWorker.register('/sw.js').catch(() => {}));
+  // BASE_URL = '/exam/' di produksi (vite base) agar SW terdaftar pada scope yang benar.
+  window.addEventListener('load', () =>
+    navigator.serviceWorker.register(import.meta.env.BASE_URL + 'sw.js').catch(() => {}),
+  );
 }
 
 // Pulihkan sesi (rotasi refresh token) sebelum render pertama agar route guard

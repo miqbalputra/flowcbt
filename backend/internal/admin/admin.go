@@ -2,6 +2,8 @@
 package admin
 
 import (
+	"flowcbt/backend/internal/audit"
+
 	"net/http"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 type Service struct {
 	DB    *platform.DB
 	Clock platform.Clock
+	Audit *audit.Writer
 }
 
 func (s *Service) Routes(r chi.Router) {
@@ -83,6 +86,9 @@ func (s *Service) setTenantStatus(w http.ResponseWriter, r *http.Request) {
 		if tag.RowsAffected() == 0 {
 			return httpx.NotFound("tenant tidak ditemukan")
 		}
+		if s.Audit != nil {
+			s.Audit.Log(r.Context(), tx, "", "user", httpx.ActorIDFrom(r.Context()), "admin.tenant_status", "tenant", id, map[string]any{"status": in.Status}, "")
+		}
 		return nil
 	})
 	if err != nil {
@@ -145,6 +151,9 @@ func (s *Service) updatePlan(w http.ResponseWriter, r *http.Request) {
 		}
 		if tag.RowsAffected() == 0 {
 			return httpx.NotFound("paket tidak ditemukan")
+		}
+		if s.Audit != nil {
+			s.Audit.Log(r.Context(), tx, "", "user", httpx.ActorIDFrom(r.Context()), "admin.plan_update", "plan", id, map[string]any{"price_idr": in.PriceIDR, "student_min": in.StudentMin, "student_max": in.StudentMax, "exam_quota": in.ExamQuota, "is_active": in.IsActive}, "")
 		}
 		return nil
 	})

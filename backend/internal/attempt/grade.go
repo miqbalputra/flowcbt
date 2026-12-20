@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"flowcbt/backend/internal/grading"
+	"flowcbt/backend/internal/authz"
 	"flowcbt/backend/internal/httpx"
 
 	"github.com/go-chi/chi/v5"
@@ -163,6 +164,9 @@ func (s *Service) gradingDetail(w http.ResponseWriter, r *http.Request) {
 	attemptID := chi.URLParam(r, "id")
 	var out []map[string]any
 	err := s.DB.WithTenantTx(r.Context(), tid, func(tx pgx.Tx) error {
+		if err := authz.From(r.Context()).CanAccessAttempt(r.Context(), tx, chi.URLParam(r, "id"), httpx.ActorIDFrom(r.Context())); err != nil {
+			return err
+		}
 		rws, err := tx.Query(r.Context(),
 			`SELECT aa.question_id, q.order_no, q.type, q.body_html, q.points, q.answer_key_json::text, q.rubric_json::text,
 			        aa.answer_json, aa.flagged, aa.is_correct, aa.auto_score, aa.score, aa.graded_by, aa.grader_comment, aa.override_reason
@@ -239,10 +243,35 @@ func (s *Service) putScore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	err := s.DB.WithTenantTx(r.Context(), tid, func(tx pgx.Tx) error {
+		if err := authz.From(r.Context()).CanAccessAttempt(r.Context(), tx, attemptID, httpx.ActorIDFrom(r.Context())); err != nil {
+			return err
+		}
+		// Batasi skor manual: 0..poin soal, dan hanya pada attempt yang sudah
+		// submitted/awaiting_manual_grading/graded (bukan sedang berlangsung).
+		var maxPoints float64
+		var st string
+		if err := tx.QueryRow(r.Context(),
+			`SELECT q.points, a.status FROM attempt_answers aa
+			 JOIN questions q ON q.id=aa.question_id
+			 JOIN attempts a ON a.id=aa.attempt_id
+			 WHERE aa.attempt_id=$1 AND aa.question_id=$2`, attemptID, qid).
+			Scan(&maxPoints, &st); err != nil {
+			return httpx.NotFound("jawaban soal tidak ditemukan")
+		}
+		if st != "submitted" && st != "awaiting_manual_grading" && st != "graded" {
+			return httpx.BadRequest(httpx.CodeValidation, "skor hanya bisa diubah setelah attempt dikumpulkan")
+		}
+		score := in.Score
+		if score < 0 {
+			score = 0
+		}
+		if score > maxPoints {
+			score = maxPoints
+		}
 		tag, err := tx.Exec(r.Context(),
 			`UPDATE attempt_answers SET score=$1, graded_by='manual', grader_id=$2, grader_comment=$3, override_reason=NULLIF($4,''), updated_at=now()
 			 WHERE attempt_id=$5 AND question_id=$6`,
-			in.Score, actor, nullStr2(in.Comment), nullStr2(in.Reason), attemptID, qid)
+			score, actor, nullStr2(in.Comment), nullStr2(in.Reason), attemptID, qid)
 		if err != nil {
 			return err
 		}
@@ -360,6 +389,9 @@ func (s *Service) cheatingDecision(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	err := s.DB.WithTenantTx(r.Context(), tid, func(tx pgx.Tx) error {
+		if err := authz.From(r.Context()).CanAccessAttempt(r.Context(), tx, attemptID, httpx.ActorIDFrom(r.Context())); err != nil {
+			return err
+		}
 		_, err := tx.Exec(r.Context(),
 			`UPDATE attempts SET cheating_status=$1, cheating_decided_by=$2, cheating_decided_at=now(), cheating_reason=$3 WHERE tenant_id=$4 AND id=$5`,
 			in.Decision, actor, nullStr2(in.Reason), tid, attemptID)
@@ -385,6 +417,9 @@ func (s *Service) regradeExam(w http.ResponseWriter, r *http.Request) {
 	examID := chi.URLParam(r, "id")
 	var ids []string
 	err := s.DB.WithTenantTx(r.Context(), tid, func(tx pgx.Tx) error {
+		if err := authz.From(r.Context()).CanAccessExam(r.Context(), tx, chi.URLParam(r, "id"), httpx.ActorIDFrom(r.Context())); err != nil {
+			return err
+		}
 		rws, err := tx.Query(r.Context(),
 			`SELECT id FROM attempts WHERE tenant_id=$1 AND exam_id=$2 AND status IN ('submitted','awaiting_manual_grading','graded')`, tid, examID)
 		if err != nil {

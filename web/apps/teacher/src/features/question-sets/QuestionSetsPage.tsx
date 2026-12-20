@@ -86,8 +86,8 @@ export default function QuestionSetsPage() {
                   <td data-label="Aksi" style={{ textAlign: 'right' }}>
                     <div style={{ display: 'flex', gap: 4, justifyContent: 'flex-end', flexWrap: 'wrap' }}>
                       {s.status === 'published'
-                        ? <Button variant="ghost" aria-label={`Unpublish ${s.title}`} onClick={() => void mutate(`/question-sets/${s.id}/unpublish`, 'POST', `${s.title} di-unpublish`)}>Unpublish</Button>
-                        : <Button variant="ghost" aria-label={`Publish ${s.title}`} onClick={() => void mutate(`/question-sets/${s.id}/publish`, 'POST', `${s.title} dipublish`)}>Publish</Button>}
+                        ? <Button variant="ghost" aria-label={`Batal terbitkan ${s.title}`} onClick={() => void mutate(`/question-sets/${s.id}/unpublish`, 'POST', `${s.title} di-unpublish`)}>Batal terbitkan</Button>
+                        : <Button variant="ghost" aria-label={`Terbitkan ${s.title}`} onClick={() => void mutate(`/question-sets/${s.id}/publish`, 'POST', `${s.title} dipublish`)}>Terbitkan</Button>}
                       <Button variant="ghost" aria-label={`Duplikat ${s.title}`} onClick={() => void mutate(`/question-sets/${s.id}/duplicate`, 'POST', `${s.title} diduplikat`)}>Duplikat</Button>
                       <Button variant="ghost" aria-label={`Arsipkan ${s.title}`} onClick={() => setToArchive(s)}>Arsipkan</Button>
                     </div>

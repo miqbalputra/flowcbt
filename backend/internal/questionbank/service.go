@@ -81,23 +81,30 @@ func (s *Service) list(w http.ResponseWriter, r *http.Request) {
 	tid := httpx.TenantIDFrom(r.Context())
 	q := r.URL.Query().Get("q")
 	status := r.URL.Query().Get("status")
+	limit, offset := httpx.PageParams(r, 200, 500)
 	var rows []QuestionSet
+	var total int
 	err := s.DB.WithTenantTx(r.Context(), tid, func(tx pgx.Tx) error {
-		query := `SELECT qs.id, qs.subject_name, qs.title, qs.description, qs.exam_code, qs.level_tags, qs.status,
-		          qs.shared_with_tenant, COALESCE(v.question_count,0), COALESCE(v.max_points,0), qs.created_at, qs.updated_at
-		   FROM question_sets qs
-		   LEFT JOIN question_set_versions v ON v.id = COALESCE(qs.published_version_id, qs.draft_version_id)
-		   WHERE qs.tenant_id=$1 AND qs.archived_at IS NULL`
+		where := ` WHERE qs.tenant_id=$1 AND qs.archived_at IS NULL`
 		args := []any{tid}
 		if status != "" {
-			query += ` AND qs.status=$2`
+			where += ` AND qs.status=$2`
 			args = append(args, status)
 		}
 		if q != "" {
-			query += ` AND (qs.title || ' ' || qs.subject_name) ILIKE '%'||$` + fmt.Sprint(len(args)+1) + `||'%'`
-			args = append(args, q)
+			esc := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(q)
+			where += ` AND (qs.title || ' ' || qs.subject_name) ILIKE $` + fmt.Sprint(len(args)+1) + ` ESCAPE '\'`
+			args = append(args, `%`+esc+`%`)
 		}
-		query += ` ORDER BY qs.updated_at DESC LIMIT 200`
+		if err := tx.QueryRow(r.Context(), `SELECT count(*) FROM question_sets qs`+where, args...).Scan(&total); err != nil {
+			return err
+		}
+		query := `SELECT qs.id, qs.subject_name, qs.title, qs.description, qs.exam_code, qs.level_tags, qs.status,
+		          qs.shared_with_tenant, COALESCE(v.question_count,0), COALESCE(v.max_points,0), qs.created_at, qs.updated_at
+		   FROM question_sets qs
+		   LEFT JOIN question_set_versions v ON v.id = COALESCE(qs.published_version_id, qs.draft_version_id)` + where +
+			` ORDER BY qs.updated_at DESC LIMIT $` + fmt.Sprint(len(args)+1) + ` OFFSET $` + fmt.Sprint(len(args)+2)
+		args = append(args, limit, offset)
 		rws, err := tx.Query(r.Context(), query, args...)
 		if err != nil {
 			return err
@@ -119,6 +126,7 @@ func (s *Service) list(w http.ResponseWriter, r *http.Request) {
 	if rows == nil {
 		rows = []QuestionSet{}
 	}
+	w.Header().Set("X-Total-Count", fmt.Sprint(total))
 	httpx.WriteJSON(w, http.StatusOK, rows)
 }
 

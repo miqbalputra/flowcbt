@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"flowcbt/backend/internal/audit"
+	"flowcbt/backend/internal/authz"
 	"flowcbt/backend/internal/billing"
 	"flowcbt/backend/internal/httpx"
 	"flowcbt/backend/internal/platform"
@@ -129,21 +130,34 @@ func parseTime(s *string) (*time.Time, error) {
 func (s *Service) list(w http.ResponseWriter, r *http.Request) {
 	tid := httpx.TenantIDFrom(r.Context())
 	status := r.URL.Query().Get("status")
+	limit, offset := httpx.PageParams(r, 200, 500)
 	var rows []Exam
+	var total int
 	err := s.DB.WithTenantTx(r.Context(), tid, func(tx pgx.Tx) error {
+		where := ` WHERE e.tenant_id=$1`
+		args := []any{tid}
+		if status != "" {
+			where += ` AND e.status=$2`
+			args = append(args, status)
+		}
+		// guru hanya melihat ujian pada kelasnya (atau yang dibuatnya)
+		if flt, a2 := authz.From(r.Context()).ExamFilter("e", args, httpx.ActorIDFrom(r.Context())); flt != "" {
+			where += flt
+			args = a2
+		}
+		if err := tx.QueryRow(r.Context(),
+			`SELECT count(*) FROM exams e`+where, args...).Scan(&total); err != nil {
+			return err
+		}
 		query := `SELECT e.id, e.question_set_id, qs.title, e.name, e.status, e.open_at, e.close_at, e.duration_minutes,
 		   e.close_policy, e.login_mode, e.max_attempts, e.score_policy, e.passing_score, e.show_score_immediately,
 		   e.show_review, e.show_explanations, e.shuffle_questions, e.shuffle_options, e.free_navigation, e.require_all_answered,
 		   e.anticheat_enabled, e.leave_tolerance_seconds, e.penalty_mode, e.penalty_value, e.penalty_max, e.flag_threshold,
 		   e.auto_submit_threshold, e.camera_enabled, e.camera_deny_policy, e.quota_source, e.published_at, e.created_at,
 		   (SELECT t.token FROM exam_tokens t WHERE t.exam_id=e.id AND t.is_active=true AND t.room_id IS NULL LIMIT 1)
-		FROM exams e JOIN question_sets qs ON qs.id=e.question_set_id WHERE e.tenant_id=$1`
-		args := []any{tid}
-		if status != "" {
-			query += ` AND e.status=$2`
-			args = append(args, status)
-		}
-		query += ` ORDER BY e.created_at DESC LIMIT 200`
+		FROM exams e JOIN question_sets qs ON qs.id=e.question_set_id` + where +
+			` ORDER BY e.created_at DESC LIMIT $` + fmt.Sprint(len(args)+1) + ` OFFSET $` + fmt.Sprint(len(args)+2)
+		args = append(args, limit, offset)
 		rws, err := tx.Query(r.Context(), query, args...)
 		if err != nil {
 			return err
@@ -173,6 +187,7 @@ func (s *Service) list(w http.ResponseWriter, r *http.Request) {
 	if rows == nil {
 		rows = []Exam{}
 	}
+	w.Header().Set("X-Total-Count", fmt.Sprint(total))
 	httpx.WriteJSON(w, http.StatusOK, rows)
 }
 
@@ -289,6 +304,9 @@ func (s *Service) get(w http.ResponseWriter, r *http.Request) {
 	var e Exam
 	var token *string
 	err := s.DB.WithTenantTx(r.Context(), tid, func(tx pgx.Tx) error {
+			if err := authz.From(r.Context()).CanAccessExam(r.Context(), tx, id, httpx.ActorIDFrom(r.Context())); err != nil {
+				return err
+			}
 		return tx.QueryRow(r.Context(),
 			`SELECT e.id, e.question_set_id, qs.title, e.name, e.status, e.open_at, e.close_at, e.duration_minutes,
 			   e.close_policy, e.login_mode, e.max_attempts, e.score_policy, e.passing_score, e.show_score_immediately,
@@ -325,6 +343,9 @@ func (s *Service) update(w http.ResponseWriter, r *http.Request) {
 	openAt, _ := parseTime(in.OpenAt)
 	closeAt, _ := parseTime(in.CloseAt)
 	err := s.DB.WithTenantTx(r.Context(), tid, func(tx pgx.Tx) error {
+			if err := authz.From(r.Context()).CanAccessExam(r.Context(), tx, id, httpx.ActorIDFrom(r.Context())); err != nil {
+				return err
+			}
 		tag, err := tx.Exec(r.Context(),
 			`UPDATE exams SET name=$1, open_at=$2, close_at=$3, duration_minutes=$4, close_policy=$5, login_mode=$6, max_attempts=$7,
 			 score_policy=$8, passing_score=$9, show_score_immediately=$10, show_review=$11, show_explanations=$12,
@@ -366,6 +387,9 @@ func (s *Service) cancel(w http.ResponseWriter, r *http.Request) {
 	tid := httpx.TenantIDFrom(r.Context())
 	id := chi.URLParam(r, "id")
 	err := s.DB.WithTenantTx(r.Context(), tid, func(tx pgx.Tx) error {
+			if err := authz.From(r.Context()).CanAccessExam(r.Context(), tx, id, httpx.ActorIDFrom(r.Context())); err != nil {
+				return err
+			}
 		tag, err := tx.Exec(r.Context(), `UPDATE exams SET status='cancelled' WHERE tenant_id=$1 AND id=$2 AND status='draft'`, tid, id)
 		if err != nil {
 			return err
@@ -400,6 +424,9 @@ func (s *Service) publish(w http.ResponseWriter, r *http.Request) {
 	// B-03: konsumsi kuota di dalam transaksi yang sama dengan UPDATE exam.
 	// Jika publish gagal, rollback otomatis mengembalikan kuota tanpa kompensasi manual.
 	err := s.DB.WithTenantTx(r.Context(), tid, func(tx pgx.Tx) error {
+			if err := authz.From(r.Context()).CanAccessExam(r.Context(), tx, id, httpx.ActorIDFrom(r.Context())); err != nil {
+				return err
+			}
 		var status string
 		var openAt, closeAt *time.Time
 		var dur *int
@@ -425,13 +452,13 @@ func (s *Service) publish(w http.ResponseWriter, r *http.Request) {
 				return consumeErr
 			}
 		}
-		token = platform.RandomToken(6)
+		token = platform.RandomToken(10)
 		if _, err := tx.Exec(r.Context(),
 			`UPDATE exams SET status='published', published_at=now(), quota_source=$1, quota_ref_id=$2, quota_refunded_at=NULL WHERE tenant_id=$3 AND id=$4`,
 			nullStr(source), nullAny(refID), tid, id); err != nil {
 			return err
 		}
-		token = platform.RandomToken(6)
+		token = platform.RandomToken(10)
 		for i := 0; i < 3; i++ {
 			tag, terr := tx.Exec(r.Context(),
 				`INSERT INTO exam_tokens (token, tenant_id, exam_id, is_active) VALUES ($1,$2,$3,true)
@@ -442,7 +469,7 @@ func (s *Service) publish(w http.ResponseWriter, r *http.Request) {
 			if tag.RowsAffected() == 1 {
 				break // token unik terpasang (M-9: collision terdeteksi, bukan lolos diam-diam)
 			}
-			token = platform.RandomToken(6)
+			token = platform.RandomToken(10)
 		}
 		s.resolveParticipants(r.Context(), tx, tid, id)
 		s.Audit.Log(r.Context(), tx, tid, "user", actor, "exam.publish", "exam", id, map[string]any{"token": token, "quota_source": source}, "")
@@ -473,6 +500,9 @@ func (s *Service) unpublish(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	actor := httpx.ActorIDFrom(r.Context())
 	err := s.DB.WithTenantTx(r.Context(), tid, func(tx pgx.Tx) error {
+			if err := authz.From(r.Context()).CanAccessExam(r.Context(), tx, id, httpx.ActorIDFrom(r.Context())); err != nil {
+				return err
+			}
 		var used int
 		if err := tx.QueryRow(r.Context(), `SELECT count(*) FROM attempts WHERE tenant_id=$1 AND exam_id=$2`, tid, id).Scan(&used); err != nil {
 			return err
@@ -509,10 +539,13 @@ func (s *Service) regenerateToken(w http.ResponseWriter, r *http.Request) {
 	actor := httpx.ActorIDFrom(r.Context())
 	var token string
 	err := s.DB.WithTenantTx(r.Context(), tid, func(tx pgx.Tx) error {
+			if err := authz.From(r.Context()).CanAccessExam(r.Context(), tx, id, httpx.ActorIDFrom(r.Context())); err != nil {
+				return err
+			}
 		if _, err := tx.Exec(r.Context(), `UPDATE exam_tokens SET is_active=false WHERE tenant_id=$1 AND exam_id=$2`, tid, id); err != nil {
 			return err
 		}
-		token = platform.RandomToken(6)
+		token = platform.RandomToken(10)
 		if _, err := tx.Exec(r.Context(),
 			`INSERT INTO exam_tokens (token, tenant_id, exam_id, is_active) VALUES ($1,$2,$3,true)`, token, tid, id); err != nil {
 			return err
@@ -541,6 +574,19 @@ func (s *Service) setAssignments(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	actor := httpx.ActorIDFrom(r.Context())
 	err := s.DB.WithTenantTx(r.Context(), tid, func(tx pgx.Tx) error {
+			if err := authz.From(r.Context()).CanAccessExam(r.Context(), tx, id, httpx.ActorIDFrom(r.Context())); err != nil {
+				return err
+			}
+		sc := authz.From(r.Context())
+		// guru hanya boleh men-assign ujian ke kelasnya sendiri, dan ke siswa pada kelasnya
+		if err := sc.RequireClassIDs(in.Classes); err != nil {
+			return err
+		}
+		for _, sid := range in.Students {
+			if err := sc.CanAccessStudent(r.Context(), tx, sid); err != nil {
+				return err
+			}
+		}
 		if _, err := tx.Exec(r.Context(), `DELETE FROM exam_assignments WHERE tenant_id=$1 AND exam_id=$2`, tid, id); err != nil {
 			return err
 		}
@@ -572,6 +618,9 @@ func (s *Service) listParticipants(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	var rows []map[string]any
 	err := s.DB.WithTenantTx(r.Context(), tid, func(tx pgx.Tx) error {
+			if err := authz.From(r.Context()).CanAccessExam(r.Context(), tx, id, httpx.ActorIDFrom(r.Context())); err != nil {
+				return err
+			}
 		rws, err := tx.Query(r.Context(),
 			`SELECT st.id, st.name, st.student_code, COALESCE(c.name,''), st.is_guest, ep.source, ep.extra_time_seconds,
 			        (SELECT count(*) FROM attempts a WHERE a.exam_id=ep.exam_id AND a.student_id=ep.student_id)
@@ -620,6 +669,12 @@ func (s *Service) extendTime(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	err := s.DB.WithTenantTx(r.Context(), tid, func(tx pgx.Tx) error {
+			if err := authz.From(r.Context()).CanAccessExam(r.Context(), tx, id, httpx.ActorIDFrom(r.Context())); err != nil {
+				return err
+			}
+			if err := authz.From(r.Context()).CanAccessStudent(r.Context(), tx, sid); err != nil {
+				return err
+			}
 		if _, err := tx.Exec(r.Context(),
 			`UPDATE exam_participants SET extra_time_seconds = extra_time_seconds + $1 WHERE tenant_id=$2 AND exam_id=$3 AND student_id=$4`,
 			in.Seconds, tid, id, sid); err != nil {
@@ -647,6 +702,12 @@ func (s *Service) resetAttempt(w http.ResponseWriter, r *http.Request) {
 	sid := chi.URLParam(r, "studentId")
 	actor := httpx.ActorIDFrom(r.Context())
 	err := s.DB.WithTenantTx(r.Context(), tid, func(tx pgx.Tx) error {
+			if err := authz.From(r.Context()).CanAccessExam(r.Context(), tx, id, httpx.ActorIDFrom(r.Context())); err != nil {
+				return err
+			}
+			if err := authz.From(r.Context()).CanAccessStudent(r.Context(), tx, sid); err != nil {
+				return err
+			}
 		tag, err := tx.Exec(r.Context(),
 			`UPDATE attempts SET status='cancelled' WHERE tenant_id=$1 AND exam_id=$2 AND student_id=$3 AND status IN ('in_progress','pending_sync')`,
 			tid, id, sid)
@@ -674,6 +735,12 @@ func (s *Service) forceSubmit(w http.ResponseWriter, r *http.Request) {
 	actor := httpx.ActorIDFrom(r.Context())
 	var attemptID string
 	err := s.DB.WithTenantTx(r.Context(), tid, func(tx pgx.Tx) error {
+			if err := authz.From(r.Context()).CanAccessExam(r.Context(), tx, id, httpx.ActorIDFrom(r.Context())); err != nil {
+				return err
+			}
+			if err := authz.From(r.Context()).CanAccessStudent(r.Context(), tx, sid); err != nil {
+				return err
+			}
 		if err := tx.QueryRow(r.Context(),
 			`SELECT id FROM attempts WHERE tenant_id=$1 AND exam_id=$2 AND student_id=$3 AND status IN ('in_progress','pending_sync') ORDER BY attempt_no DESC LIMIT 1`,
 			tid, id, sid).Scan(&attemptID); err != nil {
@@ -706,6 +773,9 @@ func (s *Service) setStatus(w http.ResponseWriter, r *http.Request, status strin
 	tid := httpx.TenantIDFrom(r.Context())
 	id := chi.URLParam(r, "id")
 	err := s.DB.WithTenantTx(r.Context(), tid, func(tx pgx.Tx) error {
+			if err := authz.From(r.Context()).CanAccessExam(r.Context(), tx, id, httpx.ActorIDFrom(r.Context())); err != nil {
+				return err
+			}
 		tag, err := tx.Exec(r.Context(), `UPDATE exams SET status=$1 WHERE tenant_id=$2 AND id=$3 AND status='published'`, status, tid, id)
 		if err != nil {
 			return err
@@ -728,6 +798,9 @@ func (s *Service) cheatingReport(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	var rows []map[string]any
 	err := s.DB.WithTenantTx(r.Context(), tid, func(tx pgx.Tx) error {
+			if err := authz.From(r.Context()).CanAccessExam(r.Context(), tx, id, httpx.ActorIDFrom(r.Context())); err != nil {
+				return err
+			}
 		rws, err := tx.Query(r.Context(),
 			`SELECT a.id, st.name, st.student_code, a.violation_count, a.cheating_status, a.penalty_points, a.final_score, a.status,
 			        (SELECT jsonb_agg(jsonb_build_object('type', v.type, 'started_at', v.started_at, 'duration_ms', v.duration_ms, 'counted', v.counted, 'penalty', v.penalty_applied) ORDER BY v.started_at)

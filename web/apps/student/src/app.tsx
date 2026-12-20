@@ -1,6 +1,6 @@
 import React from 'react';
 import { Routes, Route, Navigate, NavLink, useLocation, useNavigate } from 'react-router-dom';
-import { getAccessToken, logout as logoutAll } from '@flowcbt/api-client';
+import { getAccessToken, logout as logoutAll, SESSION_END_EVENT } from '@flowcbt/api-client';
 import { Icon } from '@flowcbt/ui';
 import LoginPage from './features/auth/LoginPage';
 import GuestPage from './features/auth/GuestPage';
@@ -40,6 +40,13 @@ function StudentBottomNav() {
 }
 
 export default function App() {
+  const nav = useNavigate();
+  // Sesi berakhir (refresh ditolak server) → arahkan ke /login.
+  React.useEffect(() => {
+    const h = () => { if (!/^\/(login|guest)/.test(location.pathname)) nav('/login', { replace: true }); };
+    window.addEventListener(SESSION_END_EVENT, h);
+    return () => window.removeEventListener(SESSION_END_EVENT, h);
+  }, [nav]);
   return (
     <>
       {/* A-10: skip-link untuk keyboard/screen reader */}

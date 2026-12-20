@@ -23,11 +23,24 @@ func NewMemLimiter() *MemLimiter {
 	return &MemLimiter{hits: map[string][]time.Time{}}
 }
 
+// maxMemKeys membatasi pertumbuhan map MemLimiter (anti memory-DoS saat Redis
+// tidak tersedia): bila jumlah kunci melebihi ini, kunci kedaluwarsa disapu.
+const maxMemKeys = 8192
+
 func (m *MemLimiter) Allow(ctx context.Context, key string, limit int, window time.Duration) (bool, time.Duration) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := time.Now()
 	cutoff := now.Add(-window)
+	if len(m.hits) > maxMemKeys {
+		// sapu kunci yang seluruh hit-nya sudah kedaluwarsa
+		for k, ts := range m.hits {
+			last := ts[len(ts)-1]
+			if !last.After(cutoff) {
+				delete(m.hits, k)
+			}
+		}
+	}
 	var kept []time.Time
 	for _, t := range m.hits[key] {
 		if t.After(cutoff) {
@@ -63,10 +76,11 @@ func (r RedisLimiter) Allow(ctx context.Context, key string, limit int, window t
 	return ok, retry
 }
 
-// NewRateLimiter: failClosed sebaiknya true saat APP_ENV=production.
+// NewRateLimiter: bila Redis dikonfigurasi, limiter WAJIB fail-closed saat Redis
+// error (apa pun env-nya) — rate limit yang gagal-open bisa disalahgunakan.
 func NewRateLimiter(redisURL string, failClosed bool) RateLimiter {
 	if redisURL != "" {
-		return &RedisLimiter{Do: redisAllowFactory(redisURL), FailClosed: failClosed}
+		return &RedisLimiter{Do: redisAllowFactory(redisURL), FailClosed: true}
 	}
 	return NewMemLimiter()
 }
@@ -80,7 +94,11 @@ func redisAllowFactory(redisURL string) func(ctx context.Context, key string, li
 			return true, 0, err
 		}
 		if n == 1 {
-			rdb.Expire(ctx, k, window)
+			// kunci kadaluarsa wajib terset; bila gagal, kunci bisa hidup selamanya
+			// (limit macet permanen) — kembalikan error agar limiter fail-closed.
+			if _, err := rdb.Expire(ctx, k, window).Result(); err != nil {
+				return true, 0, err
+			}
 		}
 		if int(n) > limit {
 			ttl, _ := rdb.TTL(ctx, k).Result()

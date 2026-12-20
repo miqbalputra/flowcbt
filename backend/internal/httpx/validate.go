@@ -119,3 +119,23 @@ func fieldName(f reflect.StructField) string {
 	}
 	return f.Name
 }
+
+// PageParams membaca limit/offset dari query string dengan batas wajar
+// (default bila tidak diisi, max agar tidak membebani DB). Server-side pagination.
+func PageParams(r *http.Request, defLimit, maxLimit int) (limit, offset int) {
+	limit, offset = defLimit, 0
+	if v := r.URL.Query().Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	if limit > maxLimit {
+		limit = maxLimit
+	}
+	if v := r.URL.Query().Get("offset"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			offset = n
+		}
+	}
+	return limit, offset
+}

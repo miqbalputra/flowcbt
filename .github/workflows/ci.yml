@@ -164,9 +164,10 @@ jobs:
           API_ORIGIN: ${{ secrets.API_ORIGIN }}
           INTERNAL_TOKEN: ${{ secrets.INTERNAL_TOKEN }}
         run: |
+          # Fail-closed di main: tanpa secret, gate HARUS gagal (bukan melewati diam-diam).
           if [[ -z "${API_ORIGIN:-}" || -z "${INTERNAL_TOKEN:-}" ]]; then
-            echo "Secret API_ORIGIN/INTERNAL_TOKEN belum dikonfigurasi — gate dilewati."
-            exit 0
+            echo "::error::Secret API_ORIGIN/INTERNAL_TOKEN belum dikonfigurasi — deploy freeze gate tidak aktif. Set secret lalu ulangi."
+            exit 1
           fi
           bash scripts/check-deploy-freeze.sh
 

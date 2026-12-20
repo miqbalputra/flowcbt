@@ -12,7 +12,22 @@ FILE="flowcbt-${STAMP}.dump"
 mkdir -p "$BACKUP_DIR"
 
 echo "==> pg_dump (custom format, compressed)"
-pg_dump -Fc -Z6 "$DATABASE_URL" -o "${BACKUP_DIR}/${FILE}"
+# Password tidak boleh muncul di argv (terlihat di `ps`): pecah DATABASE_URL ke
+# variabel PG* lalu panggil pg_dump tanpa kredensial di argumen.
+eval "$(python3 - "$DATABASE_URL" <<'PY'
+import sys, urllib.parse as u
+p = u.urlparse(sys.argv[1])
+q = u.parse_qs(p.query)
+print(f"export PGUSER={u.quote(p.username or 'postgres')}")
+if p.password: print(f"export PGPASSWORD={u.quote(u.unquote(p.password))}")
+print(f"export PGHOST={u.quote(p.hostname or '127.0.0.1')}")
+print(f"export PGPORT={u.quote(str(p.port or 5432))}")
+print(f"export PGDATABASE={u.quote(p.path.lstrip('/') or 'flowcbt')}")
+ssl = (q.get('sslmode', ['disable'])[0])
+if ssl != 'disable': print(f"export PGSSLMODE={u.quote(ssl)}")
+PY
+)"
+pg_dump -Fc -Z6 -o "${BACKUP_DIR}/${FILE}" "$PGDATABASE"
 
 echo "==> checksum"
 sha256sum "${BACKUP_DIR}/${FILE}" > "${BACKUP_DIR}/${FILE}.sha256"

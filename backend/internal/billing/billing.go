@@ -49,7 +49,12 @@ func (s *Service) RoutesPublic(r chi.Router) {
 	})
 	r.Post("/webhooks/payment/midtrans", s.webhookMidtrans)
 	r.Post("/webhooks/payment/mayar", s.webhookMayar)
-	r.Post("/webhooks/payment/mock", s.webhookMock)
+	// Rute mock hanya didaftarkan bila provider yang dikonfigurasi memang mock
+	// (dev/staging). Di produksi Config.Validate menolak mock; pengaman berlapis ini
+	// mencegah endpoint publik yang bisa mengaktifkan paket tanpa pembayaran.
+	if s.Provider != nil && s.Provider.Name() == "mock" {
+		r.Post("/webhooks/payment/mock", s.webhookMock)
+	}
 }
 
 // RoutesAuthed: endpoint /billing butuh JWT tenant (guru/admin).

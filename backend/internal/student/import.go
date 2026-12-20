@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 
+	"flowcbt/backend/internal/authz"
 	"flowcbt/backend/internal/httpx"
 	"flowcbt/backend/internal/platform"
 	"time"
@@ -61,13 +62,27 @@ func (s *Service) importTemplate(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// Batas import: ukuran file mentah dan jumlah baris dibatasi agar file berbahaya
+// (zip-bomb xlsx / CSV raksasa) tidak menghabiskan memori server (anti-DoS).
+const (
+	maxImportBytes = 25 << 20 // 25 MB
+	maxImportRows  = 5000
+)
+
 // parseImport membaca xlsx/CSV dari body multipart atau raw, mengembalikan baris valid + error per baris (AC-10).
 func parseImport(r io.Reader, filename string) ([]importRow, []importError) {
 	var rows []importRow
 	var errs []importError
 	if strings.HasSuffix(strings.ToLower(filename), ".csv") {
-		data, _ := io.ReadAll(r)
+		lr := io.LimitReader(r, maxImportBytes+1)
+		data, _ := io.ReadAll(lr)
+		if len(data) > maxImportBytes {
+			return nil, []importError{{Row: 0, Reason: "file terlalu besar (maks 25 MB)"}}
+		}
 		lines := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
+		if len(lines) > maxImportRows+1 {
+			return nil, []importError{{Row: 0, Reason: fmt.Sprintf("file terlalu banyak baris (maks %d)", maxImportRows)}}
+		}
 		start := 0
 		if len(lines) > 0 && strings.Contains(lines[0], "Nama") {
 			start = 1
@@ -88,26 +103,39 @@ func parseImport(r io.Reader, filename string) ([]importRow, []importError) {
 		}
 		return rows, errs
 	}
-	f, err := excelize.OpenReader(r)
+	// Baca xlsx secara streaming (iterator baris) agar zip-bomb tidak memuat
+	// seluruh sheet ke memori; berhenti setelah batas baris.
+	f, err := excelize.OpenReader(io.LimitReader(r, maxImportBytes+1))
 	if err != nil {
 		return nil, []importError{{Row: 0, Reason: "file bukan .xlsx/.csv yang valid: " + err.Error()}}
 	}
+	defer f.Close()
 	sheet := f.GetSheetName(0)
-	all, err := f.GetRows(sheet)
+	rowsIter, err := f.Rows(sheet)
 	if err != nil {
 		return nil, []importError{{Row: 0, Reason: err.Error()}}
 	}
-	for i, line := range all {
-		rowNo := i + 1
+	defer rowsIter.Close()
+	rowNo := 0
+	for rowsIter.Next() {
+		rowNo++
 		if rowNo == 1 {
 			continue // header
 		}
+		if rowNo > maxImportRows {
+			errs = append(errs, importError{Row: rowNo, Reason: fmt.Sprintf("diabaikan: batas %d baris terlampaui", maxImportRows)})
+			break
+		}
+		line, _ := rowsIter.Columns()
 		row, errMsg := validateRow(rowNo, line)
 		if errMsg != "" {
 			errs = append(errs, importError{Row: rowNo, Reason: errMsg})
 			continue
 		}
 		rows = append(rows, row)
+	}
+	if err := rowsIter.Error(); err != nil {
+		return nil, []importError{{Row: 0, Reason: err.Error()}}
 	}
 	return rows, errs
 }
@@ -146,7 +174,8 @@ func (s *Service) importPreview(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, httpx.BadRequest(httpx.CodeValidation, "file tidak ditemukan"))
 		return
 	}
-	rows, errs := parseImport(part, part.FileName())
+	// Batasi ukuran unggahan mentah (anti-DoS); parseImport juga membatasi baris.
+	rows, errs := parseImport(http.MaxBytesReader(w, part, maxImportBytes), part.FileName())
 	if len(rows) == 0 && len(errs) > 0 && errs[0].Row == 0 {
 		httpx.WriteError(w, httpx.BadRequest(httpx.CodeValidation, errs[0].Reason))
 		return
@@ -206,6 +235,7 @@ func (s *Service) importCommit(w http.ResponseWriter, r *http.Request) {
 		if err := s.checkLimit(r.Context(), tx, tid, len(rows)); err != nil {
 			return err
 		}
+		sc := authz.From(r.Context())
 		classCache := map[string]string{}
 		for _, row := range rows {
 			cid, ok := classCache[row.Class]
@@ -219,6 +249,14 @@ func (s *Service) importCommit(w http.ResponseWriter, r *http.Request) {
 						tid, row.Class, year).Scan(&cid); err != nil {
 						return err
 					}
+					// kelas baru otomatis di-assign ke guru pengimport
+					if httpx.ActorTypeFrom(r.Context()) == "teacher" {
+						_, _ = tx.Exec(r.Context(),
+							`INSERT INTO teacher_class_assignments (tenant_id, user_id, class_id) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`,
+							tid, actor, cid)
+					}
+				} else if err := sc.CanAccessClass(r.Context(), cid); err != nil {
+					return err // guru hanya boleh mengimpor ke kelasnya sendiri
 				}
 				classCache[row.Class] = cid
 			}
@@ -275,8 +313,16 @@ func (s *Service) export(w http.ResponseWriter, r *http.Request) {
 		          WHERE s.tenant_id=$1 AND s.merged_into_id IS NULL AND s.is_guest=false`
 		args := []any{tid}
 		if classID != "" {
+			if err := authz.From(r.Context()).CanAccessClass(r.Context(), classID); err != nil {
+				return err
+			}
 			query += ` AND s.class_id=$2`
 			args = append(args, classID)
+		}
+		// guru hanya mengexport siswa pada kelasnya
+		if flt, a2 := authz.From(r.Context()).ClassFilter("s.class_id", args); flt != "" {
+			query += flt
+			args = a2
 		}
 		query += ` ORDER BY c.name NULLS LAST, s.name`
 		rws, err := tx.Query(r.Context(), query, args...)
@@ -319,9 +365,19 @@ func (s *Service) export(w http.ResponseWriter, r *http.Request) {
 	_ = f.Write(w)
 }
 
+// csvCell menetralkan formula-injection (DDE): nilai yang diawali = + - @ @
+// diberi prefix ' agar tidak dieksekusi saat dibuka di Excel/Sheets.
+func csvCell(v string) string {
+	if v != "" && strings.ContainsAny(v[:1], "=+-@\t\r") {
+		return "'" + v
+	}
+	return v
+}
+
 func csvEscape(row []string) []string {
 	out := make([]string, len(row))
 	for i, v := range row {
+		v = csvCell(v)
 		if strings.ContainsAny(v, ",\"\n") {
 			out[i] = "\"" + strings.ReplaceAll(v, "\"", "\"\"") + "\""
 		} else {

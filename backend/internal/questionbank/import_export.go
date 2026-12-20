@@ -60,27 +60,39 @@ func (s *Service) importSet(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, httpx.BadRequest(httpx.CodeValidation, "file tidak ditemukan"))
 		return
 	}
-	f, err := excelize.OpenReader(part)
+	// Batasi ukuran unggahan mentah (anti zip-bomb/DoS); pembacaan baris di-stream
+	// dan dibatasi jumlahnya di bawah.
+	const maxImportBytes = 25 << 20 // 25 MB
+	const maxImportRows = 2000
+	f, err := excelize.OpenReader(http.MaxBytesReader(w, part, maxImportBytes))
 	if err != nil {
 		httpx.WriteError(w, httpx.BadRequest(httpx.CodeValidation, "file bukan .xlsx valid"))
 		return
 	}
-	all, err := f.GetRows(f.GetSheetName(0))
+	defer f.Close()
+	rowsIter, err := f.Rows(f.GetSheetName(0))
 	if err != nil {
 		httpx.WriteError(w, httpx.BadRequest(httpx.CodeValidation, err.Error()))
 		return
 	}
+	defer rowsIter.Close()
 	type qErr struct {
 		Row    int    `json:"row"`
 		Reason string `json:"reason"`
 	}
 	var rows []qRow
 	var errs []qErr
-	for i, line := range all {
-		rowNo := i + 1
+	rowNo := 0
+	for rowsIter.Next() {
+		rowNo++
 		if rowNo == 1 {
 			continue
 		}
+		if rowNo > maxImportRows {
+			errs = append(errs, qErr{Row: rowNo, Reason: fmt.Sprintf("diabaikan: batas %d baris terlampaui", maxImportRows)})
+			break
+		}
+		line, _ := rowsIter.Columns()
 		get := func(j int) string {
 			if j < len(line) {
 				return strings.TrimSpace(line[j])
@@ -115,6 +127,10 @@ func (s *Service) importSet(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		rows = append(rows, q)
+	}
+	if err := rowsIter.Error(); err != nil {
+		httpx.WriteError(w, httpx.BadRequest(httpx.CodeValidation, err.Error()))
+		return
 	}
 	if len(rows) == 0 && len(errs) > 0 {
 		httpx.WriteJSON(w, http.StatusOK, map[string]any{"valid": 0, "errors": errs})
@@ -152,7 +168,7 @@ func (s *Service) importSet(w http.ResponseWriter, r *http.Request) {
 			if _, err := tx.Exec(r.Context(),
 				`INSERT INTO questions (tenant_id, set_version_id, order_no, type, body_html, options_json, answer_key_json, rubric_json, points, scoring_mode, partial_wrong_penalty, shuffle_options, explanation_html, media_ids)
 				 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'all_or_nothing',true,true,NULLIF($10,''),'{}')`,
-				tid, verID, i+1, qd.Type, httpx.SanitizeHTML(qd.BodyHTML), rawOrEmpty(qd.OptionsJSON), rawOrNull(qd.AnswerKeyJSON), rawOrNull(qd.RubricJSON), qd.Points, qd.ExplanationHTML); err != nil {
+				tid, verID, i+1, qd.Type, httpx.SanitizeHTML(qd.BodyHTML), rawOrEmpty(qd.OptionsJSON), rawOrNull(qd.AnswerKeyJSON), rawOrNull(qd.RubricJSON), qd.Points, httpx.SanitizeHTML(qd.ExplanationHTML)); err != nil {
 				return err
 			}
 		}

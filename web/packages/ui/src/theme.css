@@ -102,6 +102,14 @@
   --ring: 0 0 0 2px #60a5fa;
 }
 
+/* ---- Dark theme: solid state fills harus kontras AA (teks gelap di atas tint terang) ---- */
+.dark .btn-danger { background: var(--danger); border-color: var(--danger); color: #450a0a; }
+.dark .btn-danger:hover:not(:disabled) { background: #ef4444; border-color: #ef4444; color: #450a0a; }
+.dark .toast-danger { background: var(--danger); color: #450a0a; }
+.dark .exam-timer.low { background: var(--danger); border-color: var(--danger); color: #450a0a; }
+.dark .q-nav.answered, .dark .qmap-tile.answered { background: var(--ok); border-color: var(--ok); color: #052e26; }
+.dark .q-nav.flagged, .dark .qmap-tile.flagged { background: var(--warn); border-color: var(--warn); color: #451a03; }
+
 /* ---- Dasar ---- */
 * { box-sizing: border-box; }
 html, body, #root { height: 100%; margin: 0; }

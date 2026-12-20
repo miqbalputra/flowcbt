@@ -51,6 +51,7 @@ export default function ExamWizardPage() {
     return '';
   };
   const [err, setErr] = useState('');
+  const [busy, setBusy] = useState(false);
   const goNext = () => {
     const e = stepError(step);
     if (e) { setErr(e); return; }
@@ -60,10 +61,12 @@ export default function ExamWizardPage() {
   const goPrev = () => { setErr(''); setStep(step - 1); };
 
   const createAndPublish = async () => {
+    if (busy) return; // kunci double-submit
     for (let s = 0; s <= 4; s++) {
       const e = stepError(s);
       if (e) { setStep(s); setErr(e); return; }
     }
+    setBusy(true);
     try {
       const body = {
         ...f,
@@ -77,6 +80,8 @@ export default function ExamWizardPage() {
       nav(`/exams/${r.id}`);
     } catch (err: any) {
       toast(err.message + (err.details ? ' — beli paket di /billing' : ''), 'danger');
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -182,7 +187,7 @@ export default function ExamWizardPage() {
           <Button variant="ghost" disabled={step === 0} onClick={goPrev}>Kembali</Button>
           {step < 4
             ? <Button onClick={goNext}>Lanjut</Button>
-            : <Button onClick={createAndPublish}>Publish ujian</Button>}
+            : <Button disabled={busy} onClick={createAndPublish}>{busy ? 'Memproses…' : 'Publish ujian'}</Button>}
         </div>
       </Card>
     </div>

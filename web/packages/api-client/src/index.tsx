@@ -1,25 +1,34 @@
 // Klien API terpusat (semua akses jaringan lewat sini — konvensi PRD 18.7).
-// Access token di memori; refresh token aman di localStorage dengan rotasi otomatis:
-// fetch gagal 401 → refresh sekali (single-flight) → ulangi request asli sekali.
+// Access token di memori; REFRESH token hanya sebagai cookie httpOnly dari server
+// (tidak disimpan di localStorage — anti XSS). fetch gagal 401 → refresh sekali
+// (single-flight, via cookie) → ulangi request asli sekali.
 import React from 'react';
 import { useMutation, useQuery, useQueryClient, QueryClient, QueryCache, QueryClientProvider } from '@tanstack/react-query';
 import { Card, Badge, useToast, SkeletonList } from '@flowcbt/ui';
 
 const BASE = (import.meta as any).env?.VITE_API_BASE || '/api/v1';
-const REFRESH_KEY = 'flowcbt-refresh';
+const REFRESH_KEY = 'flowcbt-refresh'; // legacy: hanya dibaca untuk migrasi, tidak ditulis lagi
 
 let accessToken: string | null = null;
 export function setAccessToken(t: string | null) { accessToken = t; }
 export function getAccessToken() { return accessToken; }
 
+// Legacy: bila versi lama menyimpan refresh token di localStorage, kembalikan untuk
+// dikirim sebagai fallback body (server tetap memprioritaskan cookie httpOnly).
 export function getRefreshToken(): string | null {
   try { return localStorage.getItem(REFRESH_KEY); } catch { return null; }
 }
-export function setRefreshToken(t: string | null) {
-  try {
-    if (t) localStorage.setItem(REFRESH_KEY, t);
-    else localStorage.removeItem(REFRESH_KEY);
-  } catch { /* storage penuh / mode privat */ }
+// Jangan lagi menyimpan refresh token ke localStorage — cukup bersihkan nilai lama.
+export function setRefreshToken(_t: string | null) {
+  try { localStorage.removeItem(REFRESH_KEY); } catch { /* abaikan */ }
+}
+
+// Marker non-httpOnly dari server: menandakan ada sesi refresh aktif di cookie.
+export function hasSession(): boolean {
+  try { return document.cookie.includes('flowcbt_sess='); } catch { return false; }
+}
+function clearLegacyRefresh() {
+  try { localStorage.removeItem(REFRESH_KEY); } catch { /* abaikan */ }
 }
 
 export interface ApiError { code: string; message: string; details?: unknown }
@@ -36,29 +45,32 @@ function parseErr(res: Response, text: string): ApiError {
 async function refreshOnce(): Promise<boolean> {
   if (!refreshPromise) {
     refreshPromise = (async () => {
-      const rt = getRefreshToken();
-      if (!rt) return false;
+      // Terutama dari cookie httpOnly (credentials same-origin); token lama di
+      // localStorage hanya sebagai fallback body untuk migrasi klien lama.
+      const legacy = getRefreshToken();
       try {
         const res = await fetch(BASE + '/auth/refresh', {
           method: 'POST',
+          credentials: 'same-origin',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ refresh_token: rt }),
+          body: JSON.stringify(legacy ? { refresh_token: legacy } : {}),
         });
         const text = await res.text();
         if (!res.ok) {
           // refresh ditolak (reuse/expired) → sesi benar-benar berakhir
           accessToken = null;
-          setRefreshToken(null);
+          clearLegacyRefresh();
+          window.dispatchEvent(new CustomEvent(SESSION_END_EVENT));
           return false;
         }
         let json: any = null;
         try { json = text ? JSON.parse(text) : null; } catch { json = text; }
         const tokens = json?.data?.tokens ?? json?.tokens;
         accessToken = tokens?.access_token ?? null;
-        if (tokens?.refresh_token) setRefreshToken(tokens.refresh_token);
+        clearLegacyRefresh();
         return !!accessToken;
       } catch {
-        return false; // offline: jangan buang refresh token, coba lagi nanti
+        return false; // offline: jangan buang sesi, coba lagi nanti
       }
     })();
   }
@@ -73,16 +85,23 @@ export type ApiOpts = { token?: boolean; headers?: Record<string, string>; raw?:
 
 async function rawFetch(method: string, path: string, body?: unknown, opts: ApiOpts = {}, retried = false): Promise<Response> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json', ...(opts.headers || {}) };
-  if (opts.token !== false && !accessToken && getRefreshToken() && !retried) {
+  if (opts.token !== false && !accessToken && (hasSession() || getRefreshToken()) && !retried) {
     await refreshOnce();
   }
   if (opts.token !== false && accessToken) headers['Authorization'] = 'Bearer ' + accessToken;
-  const res = await fetch(BASE + path, {
-    method,
-    headers,
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-  });
-  if (res.status === 401 && opts.token !== false && getRefreshToken() && !retried) {
+  let res: Response;
+  try {
+    res = await fetch(BASE + path, {
+      method,
+      headers,
+      credentials: 'same-origin', // cookie httpOnly refresh ikut terkirim
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+  } catch (err) {
+    // jaringan gagal/offline → lempar sebagai ApiError OFFLINE yang konsisten
+    throw { code: 'OFFLINE', message: 'Tidak ada koneksi. Periksa jaringan Anda lalu coba lagi.' } as ApiError;
+  }
+  if (res.status === 401 && opts.token !== false && (hasSession() || getRefreshToken()) && !retried) {
     // 401: coba refresh lalu ulangi request asli sekali (interceptor)
     const ok = await refreshOnce();
     if (ok) return rawFetch(method, path, body, opts, true);
@@ -99,11 +118,11 @@ export async function api<T>(method: string, path: string, body?: unknown, opts:
   return (json?.data !== undefined ? json.data : json) as T;
 }
 
-// Pulihkan sesi saat aplikasi dibuka: bila ada refresh token, tukar ke access token
-// (rotasi) sebelum render pertama. Aman dipanggil saat offline (return false cepat).
+// Pulihkan sesi saat aplikasi dibuka: bila ada sesi (cookie marker / legacy token),
+// tukar ke access token (rotasi) sebelum render pertama. Aman saat offline.
 export async function restoreSession(): Promise<boolean> {
   if (accessToken) return true;
-  if (!getRefreshToken()) return false;
+  if (!hasSession() && !getRefreshToken()) return false;
   return refreshOnce();
 }
 
@@ -123,19 +142,45 @@ export async function apiDownload(path: string, filename: string): Promise<void>
   document.body.appendChild(a);
   a.click();
   a.remove();
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 1000); // tunda agar download tidak terputus
 }
 
-// Logout gabungan: revoke refresh token di server (idempoten) lalu bersihkan klien.
+// Logout gabungan: revoke refresh token di server via cookie (idempoten) lalu
+// bersihkan klien. Body refresh_token legacy tetap dikirim sebagai fallback.
 export async function logout() {
   const rt = getRefreshToken();
-  if (rt) { await api('POST', '/auth/logout', { refresh_token: rt }, { token: false }).catch(() => {}); }
+  await api('POST', '/auth/logout', rt ? { refresh_token: rt } : {}, { token: false }).catch(() => {});
   accessToken = null;
-  setRefreshToken(null);
+  clearLegacyRefresh();
 }
+
+// SESSION_END_EVENT: dipancarkan saat refresh ditolak server (sesi berakhir) —
+// app mendengarkan event ini untuk redirect ke /login (D3/Y3).
+export const SESSION_END_EVENT = 'flowcbt:session-end';
 
 export function useApiQuery<T>(key: unknown[], path: string, opts: { enabled?: boolean } = {}) {
   return useQuery<T>({ queryKey: key, queryFn: () => api<T>('GET', path), enabled: opts.enabled !== false });
+}
+
+// ---- Server-side pagination (Y2): endpoint list mendukung limit/offset + header X-Total-Count ----
+export interface Page<T> { items: T[]; total: number; limit: number; offset: number }
+export async function apiPage<T>(path: string, params: { limit?: number; offset?: number } & Record<string, unknown> = {}): Promise<Page<T>> {
+  const usp = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== null && v !== '') usp.set(k, String(v));
+  }
+  const qs = usp.toString();
+  const res = await rawFetch('GET', path + (qs ? '?' + qs : ''));
+  const text = await res.text();
+  if (!res.ok) throw parseErr(res, text);
+  let json: any = null;
+  try { json = text ? JSON.parse(text) : null; } catch { json = text; }
+  const items = (json?.data !== undefined ? json.data : json) as T[];
+  const total = Number(res.headers.get('X-Total-Count') || String(items.length));
+  return { items, total, limit: params.limit ?? items.length, offset: params.offset ?? 0 };
+}
+export function useApiPage<T>(key: unknown[], path: string, params: { limit: number; offset: number } & Record<string, unknown>) {
+  return useQuery<Page<T>>({ queryKey: [...key, params], queryFn: () => apiPage<T>(path, params) });
 }
 
 export function useApiMutation<T, V>(fn: (v: V) => Promise<T>) {

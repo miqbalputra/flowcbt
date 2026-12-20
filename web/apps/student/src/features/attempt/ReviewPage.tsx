@@ -23,23 +23,23 @@ export default function ReviewPage() {
       const total = att?.packet.questions.length || 0;
       const outbox = await db.outbox.where('attemptId').equals(id!).toArray();
       const answeredIds = new Set<string>();
-      let flagged = false;
+      let flaggedCount = 0;
       // 1) jawaban yang sudah di-ACK server
       try {
         const remote = await api<any>('GET', `/attempts/${id}`);
         for (const ans of remote.answers || []) {
           if (ans.answer_json != null) answeredIds.add(ans.question_id);
-          if (ans.flagged) flagged = true;
+          if (ans.flagged) flaggedCount++;
         }
       } catch { /* offline: gunakan outbox saja */ }
       // 2) event pending di outbox (menimpa status ter-ACK)
       for (const e of outbox) {
         if (e.type === 'answer' && e.question_id && e.payload != null) answeredIds.add(e.question_id);
-        if (e.type === 'flag' && (e.payload as any)?.flagged) flagged = true;
+        if (e.type === 'flag' && (e.payload as any)?.flagged) flaggedCount++;
       }
       setSummary({
         answered: answeredIds.size,
-        flagged: flagged ? 1 : 0,
+        flagged: flaggedCount,
         total,
         pending: outbox.length,
       });

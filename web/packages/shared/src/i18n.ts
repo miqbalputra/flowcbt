@@ -58,8 +58,8 @@ export function t(key: string): string {
 const UI: Record<string, string> = {
   'status.published': 'Terbit',
   'status.draft': 'Draft',
-  'action.publish': 'Publish',
-  'action.unpublish': 'Unpublish',
+  'action.publish': 'Terbitkan',
+  'action.unpublish': 'Batal terbitkan',
   'action.duplicate': 'Duplikat',
   'action.archive': 'Arsipkan',
   'action.delete': 'Hapus',

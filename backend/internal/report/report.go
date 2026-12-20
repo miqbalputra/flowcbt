@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"flowcbt/backend/internal/authz"
 	"flowcbt/backend/internal/httpx"
 	"flowcbt/backend/internal/platform"
 	"flowcbt/backend/internal/realtime"
@@ -42,15 +43,20 @@ func (s *Service) liveList(w http.ResponseWriter, r *http.Request) {
 	now := s.Clock.Now()
 	var rows []map[string]any
 	err := s.DB.WithTenantTx(r.Context(), tid, func(tx pgx.Tx) error {
+		args := []any{tid, now, now.Add(-5 * time.Minute)}
+		where := ` WHERE e.tenant_id=$1 AND e.status='published' AND (e.open_at IS NULL OR e.open_at <= $2) AND (e.close_at IS NULL OR e.close_at >= $2)`
+		if flt, a2 := authz.From(r.Context()).ExamFilter("e", args, httpx.ActorIDFrom(r.Context())); flt != "" {
+			where += flt
+			args = a2
+		}
 		rws, err := tx.Query(r.Context(),
 			`SELECT e.id, e.name, qs.subject_name, e.close_at,
 			        (SELECT count(*) FROM exam_participants ep WHERE ep.exam_id=e.id),
 			        (SELECT count(*) FROM attempts a WHERE a.exam_id=e.id AND a.status='in_progress'),
 			        (SELECT count(*) FROM attempts a WHERE a.exam_id=e.id AND a.status NOT IN ('in_progress','cancelled')),
 			        (SELECT count(*) FROM attempts a WHERE a.exam_id=e.id AND a.last_seen_at < $3 AND a.status='in_progress')
-			 FROM exams e JOIN question_sets qs ON qs.id=e.question_set_id
-			 WHERE e.tenant_id=$1 AND e.status='published' AND (e.open_at IS NULL OR e.open_at <= $2) AND (e.close_at IS NULL OR e.close_at >= $2)
-			 ORDER BY e.open_at DESC`, tid, now, now.Add(-5*time.Minute))
+			 FROM exams e JOIN question_sets qs ON qs.id=e.question_set_id` + where + `
+			 ORDER BY e.open_at DESC`, args...)
 		if err != nil {
 			return err
 		}
@@ -92,6 +98,9 @@ func (s *Service) writeLive(w http.ResponseWriter, r *http.Request) {
 	examID := chi.URLParam(r, "examId")
 	var rows []map[string]any
 	err := s.DB.WithTenantTx(r.Context(), tid, func(tx pgx.Tx) error {
+		if err := authz.From(r.Context()).CanAccessExam(r.Context(), tx, examID, httpx.ActorIDFrom(r.Context())); err != nil {
+			return err
+		}
 		rws, err := tx.Query(r.Context(),
 			`SELECT st.id, st.name, st.student_code, COALESCE(c.name,''), st.is_guest,
 			        COALESCE(a.status,'not_started'), COALESCE(a.answered_count,0),
@@ -143,6 +152,20 @@ func (s *Service) writeLive(w http.ResponseWriter, r *http.Request) {
 func (s *Service) liveStream(w http.ResponseWriter, r *http.Request) {
 	tid := httpx.TenantIDFrom(r.Context())
 	examID := r.URL.Query().Get("examId")
+	sc := authz.From(r.Context())
+	if sc.Restricted {
+		// guru: SSE hanya untuk ujian pada kelasnya (examId wajib & valid)
+		if examID == "" {
+			httpx.WriteError(w, httpx.Forbidden("stream live butuh examId pada kelas Anda"))
+			return
+		}
+		if err := s.DB.WithTenantTx(r.Context(), tid, func(tx pgx.Tx) error {
+			return sc.CanAccessExam(r.Context(), tx, examID, httpx.ActorIDFrom(r.Context()))
+		}); err != nil {
+			httpx.WriteError(w, err)
+			return
+		}
+	}
 	topic := "live:" + tid
 	if examID != "" {
 		topic += ":" + examID
@@ -177,6 +200,10 @@ func (s *Service) history(w http.ResponseWriter, r *http.Request) {
 		if q != "" {
 			query += ` AND (e.name || ' ' || qs.subject_name || ' ' || qs.exam_code) ILIKE '%'||$2||'%'`
 			args = append(args, q)
+		}
+		if flt, a2 := authz.From(r.Context()).ExamFilter("e", args, httpx.ActorIDFrom(r.Context())); flt != "" {
+			query += flt
+			args = a2
 		}
 		query += ` ORDER BY COALESCE(e.close_at, e.published_at) DESC NULLS LAST LIMIT 200`
 		rws, err := tx.Query(r.Context(), query, args...)
@@ -215,6 +242,9 @@ func (s *Service) examReport(w http.ResponseWriter, r *http.Request) {
 	examID := chi.URLParam(r, "id")
 	var out map[string]any
 	err := s.DB.WithTenantTx(r.Context(), tid, func(tx pgx.Tx) error {
+		if err := authz.From(r.Context()).CanAccessExam(r.Context(), tx, examID, httpx.ActorIDFrom(r.Context())); err != nil {
+			return err
+		}
 		var name, subject string
 		var passing *float64
 		if err := tx.QueryRow(r.Context(),
@@ -283,6 +313,9 @@ func (s *Service) examAttempts(w http.ResponseWriter, r *http.Request) {
 	var scorePolicy string
 	var rows []map[string]any
 	err := s.DB.WithTenantTx(r.Context(), tid, func(tx pgx.Tx) error {
+		if err := authz.From(r.Context()).CanAccessExam(r.Context(), tx, examID, httpx.ActorIDFrom(r.Context())); err != nil {
+			return err
+		}
 		if err := tx.QueryRow(r.Context(), `SELECT score_policy FROM exams WHERE tenant_id=$1 AND id=$2`, tid, examID).Scan(&scorePolicy); err != nil {
 			return httpx.NotFound("ujian tidak ditemukan")
 		}
@@ -330,6 +363,9 @@ func (s *Service) itemAnalysis(w http.ResponseWriter, r *http.Request) {
 	examID := chi.URLParam(r, "id")
 	var rows []map[string]any
 	err := s.DB.WithTenantTx(r.Context(), tid, func(tx pgx.Tx) error {
+		if err := authz.From(r.Context()).CanAccessExam(r.Context(), tx, examID, httpx.ActorIDFrom(r.Context())); err != nil {
+			return err
+		}
 		var setVerID string
 		if err := tx.QueryRow(r.Context(), `SELECT set_version_id FROM exams WHERE tenant_id=$1 AND id=$2`, tid, examID).Scan(&setVerID); err != nil {
 			return httpx.NotFound("ujian tidak ditemukan")
@@ -394,6 +430,9 @@ func (s *Service) exportExam(w http.ResponseWriter, r *http.Request) {
 	var rows []row
 	var examName string
 	err := s.DB.WithTenantTx(r.Context(), tid, func(tx pgx.Tx) error {
+		if err := authz.From(r.Context()).CanAccessExam(r.Context(), tx, examID, httpx.ActorIDFrom(r.Context())); err != nil {
+			return err
+		}
 		if err := tx.QueryRow(r.Context(), `SELECT name FROM exams WHERE tenant_id=$1 AND id=$2`, tid, examID).Scan(&examName); err != nil {
 			return httpx.NotFound("ujian tidak ditemukan")
 		}
@@ -427,7 +466,8 @@ func (s *Service) exportExam(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="rekap-%s.csv"`, strings.ReplaceAll(examName, " ", "-")))
 		for _, d := range data {
-			w.Write([]byte(strings.Join(d, ",") + "\n"))
+			// pakai csvEscape + netralisasi formula (anti CSV-injection dari nama siswa)
+			w.Write([]byte(strings.Join(csvEscape(d), ",") + "\n"))
 		}
 		return
 	}
@@ -462,3 +502,20 @@ var _ = context.Background
 
 // AttemptsHandler mengekspos rekap nilai per ujian sebagai handler (dipasang di /exams/{id}/attempts sesuai PRD Bagian 9).
 func (s *Service) AttemptsHandler() http.HandlerFunc { return s.examAttempts }
+
+// csvEscape: quote bila mengandung , " \n, dan netralkan formula-injection
+// (awalan = + - @) agar aman dibuka di Excel/Sheets.
+func csvEscape(row []string) []string {
+	out := make([]string, len(row))
+	for i, v := range row {
+		if v != "" && strings.ContainsAny(v[:1], "=+-@\t\r") {
+			v = "'" + v
+		}
+		if strings.ContainsAny(v, ",\"\n") {
+			out[i] = "\"" + strings.ReplaceAll(v, "\"", "\"\"") + "\""
+		} else {
+			out[i] = v
+		}
+	}
+	return out
+}

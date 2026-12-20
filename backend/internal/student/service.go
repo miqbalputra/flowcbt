@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"flowcbt/backend/internal/audit"
+	"flowcbt/backend/internal/authz"
 	"flowcbt/backend/internal/httpx"
 	"flowcbt/backend/internal/platform"
 
@@ -82,25 +83,39 @@ func (s *Service) list(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query().Get("q")
 	classID := r.URL.Query().Get("class_id")
 	includeGuests := r.URL.Query().Get("guests") == "1"
+	limit, offset := httpx.PageParams(r, 200, 1000)
 	var rows []Student
+	var total int
 	err := s.DB.WithTenantTx(r.Context(), tid, func(tx pgx.Tx) error {
-		query := `SELECT s.id, s.student_code, s.nis, s.name, s.gender, s.class_id, COALESCE(c.name,''), s.username,
-		          (s.password_hash IS NOT NULL), s.is_guest, s.status, s.created_at
-		   FROM students s LEFT JOIN classes c ON c.id = s.class_id
-		   WHERE s.tenant_id=$1 AND s.merged_into_id IS NULL`
+		where := ` WHERE s.tenant_id=$1 AND s.merged_into_id IS NULL`
 		args := []any{tid}
 		if !includeGuests {
-			query += ` AND s.is_guest = false`
+			where += ` AND s.is_guest = false`
 		}
 		if classID != "" {
-			query += ` AND s.class_id = $` + fmt.Sprint(len(args)+1)
+			where += ` AND s.class_id = $` + fmt.Sprint(len(args)+1)
 			args = append(args, classID)
 		}
 		if q != "" {
-			query += ` AND (s.name ILIKE '%'||$` + fmt.Sprint(len(args)+1) + `||'%' OR s.student_code ILIKE '%'||$` + fmt.Sprint(len(args)+1) + `||'%' OR s.nis ILIKE '%'||$` + fmt.Sprint(len(args)+1) + `||'%')`
-			args = append(args, q)
+			// escape wildcard LIKE agar input pengguna tidak menyalahgunakan ILIKE
+			esc := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(q)
+			pat := `%` + esc + `%`
+			where += ` AND (s.name ILIKE $` + fmt.Sprint(len(args)+1) + ` ESCAPE '\' OR s.student_code ILIKE $` + fmt.Sprint(len(args)+1) + ` ESCAPE '\' OR s.nis ILIKE $` + fmt.Sprint(len(args)+1) + ` ESCAPE '\')`
+			args = append(args, pat)
 		}
-		query += ` ORDER BY c.name NULLS LAST, s.name LIMIT 500`
+		// guru hanya melihat siswa pada kelas yang di-assign kepadanya
+		if flt, a2 := authz.From(r.Context()).ClassFilter("s.class_id", args); flt != "" {
+			where += flt
+			args = a2
+		}
+		if err := tx.QueryRow(r.Context(), `SELECT count(*) FROM students s`+where, args...).Scan(&total); err != nil {
+			return err
+		}
+		query := `SELECT s.id, s.student_code, s.nis, s.name, s.gender, s.class_id, COALESCE(c.name,''), s.username,
+		          (s.password_hash IS NOT NULL), s.is_guest, s.status, s.created_at
+		   FROM students s LEFT JOIN classes c ON c.id = s.class_id` + where +
+			` ORDER BY c.name NULLS LAST, s.name LIMIT $` + fmt.Sprint(len(args)+1) + ` OFFSET $` + fmt.Sprint(len(args)+2)
+		args = append(args, limit, offset)
 		rws, err := tx.Query(r.Context(), query, args...)
 		if err != nil {
 			return err
@@ -122,6 +137,7 @@ func (s *Service) list(w http.ResponseWriter, r *http.Request) {
 	if rows == nil {
 		rows = []Student{}
 	}
+	w.Header().Set("X-Total-Count", fmt.Sprint(total))
 	httpx.WriteJSON(w, http.StatusOK, rows)
 }
 
@@ -150,6 +166,10 @@ func (s *Service) create(w http.ResponseWriter, r *http.Request) {
 	}
 	tid := httpx.TenantIDFrom(r.Context())
 	actor := httpx.ActorIDFrom(r.Context())
+	if err := authz.From(r.Context()).CanAccessClass(r.Context(), *in.ClassID); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
 	var st Student
 	err := s.DB.WithTenantTx(r.Context(), tid, func(tx pgx.Tx) error {
 		if err := s.checkLimit(r.Context(), tx, tid, 1); err != nil {
@@ -192,6 +212,9 @@ func (s *Service) get(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	var st Student
 	err := s.DB.WithTenantTx(r.Context(), tid, func(tx pgx.Tx) error {
+		if err := authz.From(r.Context()).CanAccessStudent(r.Context(), tx, id); err != nil {
+			return err
+		}
 		return tx.QueryRow(r.Context(),
 			`SELECT s.id, s.student_code, s.nis, s.name, s.gender, s.class_id, COALESCE(c.name,''), s.username,
 			        (s.password_hash IS NOT NULL), s.is_guest, s.status, s.created_at
@@ -216,6 +239,14 @@ func (s *Service) update(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	actor := httpx.ActorIDFrom(r.Context())
 	err := s.DB.WithTenantTx(r.Context(), tid, func(tx pgx.Tx) error {
+		if err := authz.From(r.Context()).CanAccessStudent(r.Context(), tx, id); err != nil {
+			return err
+		}
+		if in.ClassID != nil && *in.ClassID != "" {
+			if err := authz.From(r.Context()).CanAccessClass(r.Context(), *in.ClassID); err != nil {
+				return err
+			}
+		}
 		tag, err := tx.Exec(r.Context(),
 			`UPDATE students SET name=$1, name_normalized=$2, gender=$3, class_id=$4, nis=$5, nisn=$6, email=$7, guardian_phone=$8
 			 WHERE tenant_id=$9 AND id=$10`,
@@ -240,6 +271,9 @@ func (s *Service) remove(w http.ResponseWriter, r *http.Request) {
 	tid := httpx.TenantIDFrom(r.Context())
 	id := chi.URLParam(r, "id")
 	err := s.DB.WithTenantTx(r.Context(), tid, func(tx pgx.Tx) error {
+		if err := authz.From(r.Context()).CanAccessStudent(r.Context(), tx, id); err != nil {
+			return err
+		}
 		tag, err := tx.Exec(r.Context(), `UPDATE students SET status='archived' WHERE tenant_id=$1 AND id=$2`, tid, id)
 		if err != nil {
 			return err
@@ -274,6 +308,15 @@ func (s *Service) moveClass(w http.ResponseWriter, r *http.Request) {
 	actor := httpx.ActorIDFrom(r.Context())
 	moved := 0
 	err := s.DB.WithTenantTx(r.Context(), tid, func(tx pgx.Tx) error {
+		sc := authz.From(r.Context())
+		if err := sc.CanAccessClass(r.Context(), in.ClassID); err != nil {
+			return err
+		}
+		for _, sid := range in.StudentIDs {
+			if err := sc.CanAccessStudent(r.Context(), tx, sid); err != nil {
+				return err
+			}
+		}
 		// tutup riwayat kelas lama
 		if _, err := tx.Exec(r.Context(),
 			`UPDATE student_class_history SET to_date = CURRENT_DATE
@@ -309,6 +352,13 @@ func (s *Service) mergeGuest(w http.ResponseWriter, r *http.Request) {
 	targetID := chi.URLParam(r, "targetId")
 	actor := httpx.ActorIDFrom(r.Context())
 	err := s.DB.WithTenantTx(r.Context(), tid, func(tx pgx.Tx) error {
+		sc := authz.From(r.Context())
+		if err := sc.CanAccessStudent(r.Context(), tx, guestID); err != nil {
+			return err
+		}
+		if err := sc.CanAccessStudent(r.Context(), tx, targetID); err != nil {
+			return err
+		}
 		var isGuest bool
 		if err := tx.QueryRow(r.Context(), `SELECT is_guest FROM students WHERE tenant_id=$1 AND id=$2`, tid, guestID).Scan(&isGuest); err != nil || !isGuest {
 			return httpx.BadRequest(httpx.CodeValidation, "hanya peserta tamu yang bisa digabung")
@@ -349,6 +399,9 @@ func (s *Service) resetPassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	err = s.DB.WithTenantTx(r.Context(), tid, func(tx pgx.Tx) error {
+		if err := authz.From(r.Context()).CanAccessStudent(r.Context(), tx, id); err != nil {
+			return err
+		}
 		tag, err := tx.Exec(r.Context(), `UPDATE students SET password_hash=$1 WHERE tenant_id=$2 AND id=$3`, h, tid, id)
 		if err != nil {
 			return err
@@ -372,6 +425,9 @@ func (s *Service) trackRecord(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	var out map[string]any
 	err := s.DB.WithTenantTx(r.Context(), tid, func(tx pgx.Tx) error {
+		if err := authz.From(r.Context()).CanAccessStudent(r.Context(), tx, id); err != nil {
+			return err
+		}
 		var name, code string
 		if err := tx.QueryRow(r.Context(), `SELECT name, student_code FROM students WHERE tenant_id=$1 AND id=$2`, tid, id).Scan(&name, &code); err != nil {
 			return httpx.NotFound("siswa tidak ditemukan")

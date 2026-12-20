@@ -135,7 +135,10 @@ func (i *Issuer) RotateWithDevice(ctx context.Context, q platform.Queryer, rawRe
 	if time.Now().After(expiresAt) {
 		return nil, httpx.Unauthorized("refresh token tidak berlaku")
 	}
-	if expectedDeviceHash != "" && (device == nil || *device != expectedDeviceHash) {
+	// Perangkat hanya ditegakkan bila token memang terikat perangkat (device_hash
+	// tersimpan). Token tanpa device (login user biasa) diperlakukan "unbound" agar
+	// cookie perangkat lama dari login tamu tidak mencabut seluruh family (self-DoS).
+	if expectedDeviceHash != "" && device != nil && *device != expectedDeviceHash {
 		// Perangkat berbeda → cabut family (token diduga dicuri).
 		_, _ = q.Exec(ctx, `UPDATE refresh_tokens SET revoked_at = now() WHERE family_id = $1 AND revoked_at IS NULL`, family)
 		return nil, httpx.Unauthorized("refresh token tidak cocok dengan perangkat ini; sesi dicabut")

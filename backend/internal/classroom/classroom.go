@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"flowcbt/backend/internal/audit"
+	"flowcbt/backend/internal/authz"
 	"flowcbt/backend/internal/httpx"
 	"flowcbt/backend/internal/platform"
 
@@ -59,6 +60,11 @@ func (s *Service) list(w http.ResponseWriter, r *http.Request) {
 		if q != "" {
 			query += ` AND (c.name ILIKE '%'||$2||'%' )`
 			args = append(args, q)
+		}
+		// guru hanya melihat kelas yang di-assign kepadanya
+		if flt, a2 := authz.From(r.Context()).ClassFilter("c.id", args); flt != "" {
+			query += flt
+			args = a2
 		}
 		query += ` ORDER BY c.name`
 		rws, err := tx.Query(r.Context(), query, args...)
@@ -116,6 +122,12 @@ func (s *Service) create(w http.ResponseWriter, r *http.Request) {
 			}
 			return err
 		}
+		// kelas yang dibuat guru otomatis di-assign ke guru tersebut
+		if httpx.ActorTypeFrom(r.Context()) == "teacher" {
+			_, _ = tx.Exec(r.Context(),
+				`INSERT INTO teacher_class_assignments (tenant_id, user_id, class_id) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`,
+				tid, actor, c.ID)
+		}
 		s.Audit.Log(r.Context(), tx, tid, "user", actor, "class.create", "class", c.ID, map[string]any{"name": in.Name}, "")
 		return nil
 	})
@@ -129,6 +141,10 @@ func (s *Service) create(w http.ResponseWriter, r *http.Request) {
 func (s *Service) get(w http.ResponseWriter, r *http.Request) {
 	tid := httpx.TenantIDFrom(r.Context())
 	id := chi.URLParam(r, "id")
+	if err := authz.From(r.Context()).CanAccessClass(r.Context(), id); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
 	var c Class
 	err := s.DB.WithTenantTx(r.Context(), tid, func(tx pgx.Tx) error {
 		return tx.QueryRow(r.Context(),
@@ -153,6 +169,10 @@ func (s *Service) update(w http.ResponseWriter, r *http.Request) {
 	tid := httpx.TenantIDFrom(r.Context())
 	id := chi.URLParam(r, "id")
 	actor := httpx.ActorIDFrom(r.Context())
+	if err := authz.From(r.Context()).CanAccessClass(r.Context(), id); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
 	err := s.DB.WithTenantTx(r.Context(), tid, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(r.Context(),
 			`UPDATE classes SET name=$1, academic_year=$2 WHERE tenant_id=$3 AND id=$4`,
@@ -177,6 +197,10 @@ func (s *Service) archive(w http.ResponseWriter, r *http.Request) {
 	tid := httpx.TenantIDFrom(r.Context())
 	id := chi.URLParam(r, "id")
 	actor := httpx.ActorIDFrom(r.Context())
+	if err := authz.From(r.Context()).CanAccessClass(r.Context(), id); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
 	err := s.DB.WithTenantTx(r.Context(), tid, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(r.Context(),
 			`UPDATE classes SET archived_at = COALESCE(archived_at, now()) WHERE tenant_id=$1 AND id=$2`, tid, id)

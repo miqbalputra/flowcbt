@@ -12,7 +12,9 @@ var htmlPolicy = func() *bluemonday.Policy {
 	p.AllowAttrs("href").OnElements("a")
 	p.AllowAttrs("class").OnElements("span", "div", "p", "pre", "code")
 	p.AllowAttrs("controls").OnElements("audio")
-	p.AllowURLSchemes("http", "https", "data")
+	// Hanya http/https — skema "data:" dihapus (bisa menyisipkan konten aktif
+	// seperti data:text/html pada beberapa konteks).
+	p.AllowURLSchemes("http", "https")
 	return p
 }()
 

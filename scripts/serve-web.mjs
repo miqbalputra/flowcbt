@@ -3,8 +3,8 @@
 //   ROOT=web/apps/teacher/dist PORT=5173 node scripts/serve-web.mjs
 //   ROOT=web/apps/student/dist PORT=5174 node scripts/serve-web.mjs
 import { createServer } from 'node:http';
-import { createReadStream, existsSync, statSync } from 'node:fs';
-import { join, extname, normalize } from 'node:path';
+import { createReadStream, existsSync, statSync, realpathSync } from 'node:fs';
+import { join, extname, normalize, sep } from 'node:path';
 
 const ROOT = process.env.ROOT;
 const PORT = Number(process.env.PORT || 5173);
@@ -29,7 +29,7 @@ function securityHeaders(res, isHtml) {
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'camera=(self), microphone=(), geolocation=()');
   res.setHeader('Content-Security-Policy',
-    "default-src 'self'; img-src 'self' data: https:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'");
+    "default-src 'self'; img-src 'self' data: https:; style-src 'self'; worker-src 'self'; form-action 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'");
   if (isHtml) res.setHeader('Cache-Control', 'no-cache');
 }
 
@@ -59,8 +59,24 @@ const server = createServer(async (req, res) => {
       const target = API_ORIGIN + req.url;
       // Kumpulkan body dulu — stream req tidak bisa dipakai ulang oleh fetch.
       const chunks = [];
-      for await (const chunk of req) chunks.push(chunk);
+      let size = 0;
+      const MAX_BODY = 20 * 1024 * 1024; // sama dengan client_max_body_size nginx
+      for await (const chunk of req) {
+        size += chunk.length;
+        if (size > MAX_BODY) {
+          if (!res.headersSent) { securityHeaders(res, false); res.statusCode = 413; res.setHeader('Content-Type', 'application/json; charset=utf-8'); }
+          res.end(JSON.stringify({ error: { code: 'PAYLOAD_TOO_LARGE', message: 'body terlalu besar (maks 20MB)' } }));
+          return;
+        }
+        chunks.push(chunk);
+      }
       const raw = Buffer.concat(chunks);
+      // teruskan IP klien agar rate-limit di API memakai IP asli, bukan 127.0.0.1
+      headers0: {
+        const fwd = req.headers['x-forwarded-for'];
+        const ip = req.socket.remoteAddress || '';
+        req.headers['x-forwarded-for'] = fwd ? `${fwd}, ${ip}` : ip;
+      }
       const headers = { ...req.headers, host: new URL(API_ORIGIN).host };
       delete headers['content-length'];
       const r = await fetch(target, {
@@ -95,6 +111,14 @@ const server = createServer(async (req, res) => {
   let path = normalize(decodeURIComponent(url.pathname)).replace(/^(\.\.[/\\])+/, '');
   if (path === '/' || path === '\\') path = '/index.html';
   let file = join(ROOT, path);
+  // containment check: path hasil resolve harus tetap di dalam ROOT (anti path traversal)
+  const realRoot = realpathSync(ROOT);
+  const realFile = existsSync(file) ? realpathSync(file) : '';
+  if (realFile && !realFile.startsWith(realRoot + sep)) {
+    securityHeaders(res, false);
+    res.statusCode = 403;
+    return res.end('Forbidden');
+  }
   if (existsSync(file) && statSync(file).isFile()) return sendFile(res, file);
 
   // SPA fallback (termasuk /exam/... untuk app siswa).

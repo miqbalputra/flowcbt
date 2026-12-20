@@ -1,12 +1,12 @@
 import React from 'react';
 import { Link } from 'react-router-dom';
-import { api, useApiQuery } from '@flowcbt/api-client';
+import { api, useApiQuery, QueryError } from '@flowcbt/api-client';
 import { Button, Card, Badge, SkeletonList, PageHeader, EmptyState, Icon } from '@flowcbt/ui';
 import { fmtDateTime } from '@flowcbt/shared';
 
 // Riwayat ujian & nilai siswa (FR-6.6).
 export default function HistoryPage() {
-  const { data: exams, isLoading } = useApiQuery<any[]>(['my-exams'], '/me/exams');
+  const { data: exams, isLoading, error, refetch } = useApiQuery<any[]>(['my-exams'], '/me/exams');
   const done = (exams || []).filter((e) => e.state === 'closed' || e.last_score != null);
   return (
     <div className="app-wrap">
@@ -17,7 +17,8 @@ export default function HistoryPage() {
       />
       <div style={{ display: 'grid', gap: 10 }}>
         {isLoading && <SkeletonList rows={3} height={28} gap={14} />}
-        {!isLoading && done.map((e) => (
+        {!isLoading && error && <QueryError error={error} onRetry={refetch} />}
+        {!isLoading && !error && done.map((e) => (
           <Card key={e.exam_id} style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
             <span className="st-exam-badge" aria-hidden="true"><Icon name="trophy" /></span>
             <div style={{ flex: 1, minWidth: 0 }}>
@@ -32,7 +33,7 @@ export default function HistoryPage() {
             )}
           </Card>
         ))}
-        {!isLoading && done.length === 0 && <Card><EmptyState icon="trophy" title="Belum ada riwayat">Selesaikan ujian pertama Anda, nilainya muncul di sini.</EmptyState></Card>}
+        {!isLoading && !error && done.length === 0 && <Card><EmptyState icon="trophy" title="Belum ada riwayat">Selesaikan ujian pertama Anda, nilainya muncul di sini.</EmptyState></Card>}
       </div>
     </div>
   );

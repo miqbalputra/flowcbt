@@ -1,6 +1,6 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { api, useApiQuery, apiDownload, getAccessToken, API_BASE } from '@flowcbt/api-client';
+import { api, useApiQuery, useApiPage, apiDownload, getAccessToken, API_BASE, QueryError } from '@flowcbt/api-client';
 import {
   Button, Modal, useToast, Badge, Input, SkeletonTableRows, PageHeader, EmptyState, Icon,
   DataTableToolbar, SortTh, type SortState,
@@ -10,10 +10,23 @@ import { statusLabel, statusTone } from '@flowcbt/shared';
 // Manajemen siswa (FR-3.2/3.3/3.4): tabel padat, import 3 langkah, export, pindah kelas massal.
 export default function StudentsPage() {
   const toast = useToast();
-  const { data: students, refetch, error: errStudents, isLoading: lStudents } = useApiQuery<any[]>(['students'], '/students?guests=1');
-  const { data: classes } = useApiQuery<any[]>(['classes'], '/classes');
+  // Server-side pagination + pencarian (Y2): q/class_id diproses di server via limit/offset.
+  const PAGE_SIZE = 50;
+  const [page, setPage] = useState(0);
+  const [qInput, setQInput] = useState('');
   const [q, setQ] = useState('');
+  useEffect(() => {
+    const t = setTimeout(() => { setQ(qInput.trim()); setPage(0); }, 350);
+    return () => clearTimeout(t);
+  }, [qInput]);
   const [classFilter, setClassFilter] = useState('');
+  const { data: pageData, refetch, error: errStudents, isLoading: lStudents } = useApiPage<any>(['students'], '/students', {
+    guests: 1, q, class_id: classFilter, limit: PAGE_SIZE, offset: page * PAGE_SIZE,
+  });
+  const students = pageData?.items;
+  const total = pageData?.total ?? 0;
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const { data: classes } = useApiQuery<any[]>(['classes'], '/classes');
   const [typeFilter, setTypeFilter] = useState('');
   const [importOpen, setImportOpen] = useState(false);
   const [preview, setPreview] = useState<any>(null);
@@ -28,12 +41,10 @@ export default function StudentsPage() {
   const onSort = (col: string) => setSort((v) => ({ col, dir: v.col === col && v.dir === 'asc' ? 'desc' : 'asc' }));
 
   const list = useMemo(() => {
-    const needle = q.trim().toLowerCase();
+    // q & classFilter sudah difilter di server; di sini tinggal filter tipe + sort per halaman
     const arr = (students || []).filter((s) => {
-      const okQ = !needle || s.name.toLowerCase().includes(needle) || (s.student_code || '').toLowerCase().includes(needle) || (s.nis || '').includes(needle);
-      const okC = !classFilter || s.class_id === classFilter;
       const okT = !typeFilter || (typeFilter === 'guest' ? s.is_guest : !s.is_guest);
-      return okQ && okC && okT;
+      return okT;
     });
     arr.sort((a, b) => {
       const av = String(a[sort.col] ?? '').toLowerCase();
@@ -43,7 +54,7 @@ export default function StudentsPage() {
       return 0;
     });
     return arr;
-  }, [students, q, classFilter, typeFilter, sort]);
+  }, [students, typeFilter, sort]);
 
   const allSelected = list.length > 0 && list.every((s) => selected.includes(s.id));
   const toggleAll = (checked: boolean) => setSelected(checked ? list.map((s) => s.id) : []);
@@ -107,7 +118,7 @@ export default function StudentsPage() {
       />
 
       <DataTableToolbar>
-        <Input placeholder="Cari nama, kode, atau NIS…" aria-label="Cari siswa" value={q} onChange={(e) => setQ(e.target.value)} />
+        <Input placeholder="Cari nama, kode, atau NIS…" aria-label="Cari siswa" value={qInput} onChange={(e) => setQInput(e.target.value)} />
         <select className="input" aria-label="Filter kelas" value={classFilter} onChange={(e) => setClassFilter(e.target.value)}>
           <option value="">Semua kelas</option>
           {(classes || []).map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
@@ -118,7 +129,7 @@ export default function StudentsPage() {
           <option value="guest">Peserta tamu</option>
         </select>
         <span className="toolbar-spacer" />
-        <span className="toolbar-meta">{list.length} dari {(students || []).length} siswa</span>
+        <span className="toolbar-meta">{total} siswa total</span>
       </DataTableToolbar>
 
       {selected.length > 0 && (
@@ -134,7 +145,7 @@ export default function StudentsPage() {
         </div>
       )}
 
-      {errStudents && <EmptyState icon="alert" title="Gagal memuat siswa">{errStudents.message}</EmptyState>}
+      {errStudents && <QueryError error={errStudents} onRetry={refetch} />}
 
       {!errStudents && (
         <div className="table-wrap">
@@ -189,6 +200,14 @@ export default function StudentsPage() {
                 </tbody>
               )}
           </table>
+        </div>
+      )}
+
+      {!errStudents && totalPages > 1 && (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 8, justifyContent: 'flex-end' }}>
+          <span className="toolbar-meta">Hal. {page + 1} dari {totalPages} · {total} siswa</span>
+          <Button variant="ghost" disabled={page === 0} onClick={() => setPage(page - 1)}><Icon name="chevron-left" /> Prev</Button>
+          <Button variant="ghost" disabled={page + 1 >= totalPages} onClick={() => setPage(page + 1)}>Next <Icon name="chevron-right" /></Button>
         </div>
       )}
 

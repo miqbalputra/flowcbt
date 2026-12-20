@@ -1,6 +1,6 @@
 import React from 'react';
-import { Routes, Route, Navigate } from 'react-router-dom';
-import { getAccessToken } from '@flowcbt/api-client';
+import { Routes, Route, Navigate, useNavigate } from 'react-router-dom';
+import { getAccessToken, SESSION_END_EVENT } from '@flowcbt/api-client';
 import Layout from './layout';
 import LoginPage from './features/auth/LoginPage';
 import RegisterPage from './features/auth/RegisterPage';
@@ -28,6 +28,13 @@ function RequireAuth({ children }: { children: React.ReactElement }) {
 }
 
 export default function App() {
+  const nav = useNavigate();
+  // Sesi berakhir (refresh ditolak server) → arahkan ke /login dari halaman mana pun.
+  React.useEffect(() => {
+    const h = () => { if (!location.pathname.startsWith('/login') && !location.pathname.startsWith('/register')) nav('/login', { replace: true }); };
+    window.addEventListener(SESSION_END_EVENT, h);
+    return () => window.removeEventListener(SESSION_END_EVENT, h);
+  }, [nav]);
   return (
     <Routes>
       <Route path="/login" element={<LoginPage />} />

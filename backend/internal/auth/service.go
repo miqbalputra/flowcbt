@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -174,6 +176,13 @@ type LoginInput struct {
 	Password string `json:"password" validate:"required"`
 }
 
+// dummyHash dipakai saat email tidak ditemukan agar waktu verifikasi sama
+// (mencegah timing oracle enumerasi email).
+var dummyHash = func() string {
+	h, _ := HashPassword("dummy-password-for-timing-equalization")
+	return h
+}()
+
 // Login user (lintas tenant, karena itu system tx). Rate limit + lockout sementara (FR-1.2).
 func (s *Service) Login(ctx context.Context, in LoginInput, ip, ua string) (*TokenPair, map[string]any, error) {
 	email := strings.ToLower(strings.TrimSpace(in.Email))
@@ -196,6 +205,9 @@ func (s *Service) Login(ctx context.Context, in LoginInput, ip, ua string) (*Tok
 			Scan(&userID, &tenantID, &role, &pwHash, &status, &verified, &failed, &lockedUntil)
 	})
 	if err != nil {
+		// Anti timing-oracle: tetap jalankan verifikasi argon2id pada hash dummy
+		// agar respons untuk email yang tidak ada memakan waktu yang sama.
+		_ = VerifyPassword(in.Password, dummyHash)
 		return nil, nil, httpx.Unauthorized("email atau password salah")
 	}
 	if lockedUntil != nil && s.Clock.Now().Before(*lockedUntil) {
@@ -376,6 +388,7 @@ func (s *Service) StudentLogin(ctx context.Context, in StudentLoginInput, ip, ua
 			tenantID, strings.ToLower(in.Username)).Scan(&studentID, &pwHash, &status, &studentName)
 	})
 	if err != nil {
+		_ = VerifyPassword(in.Password, dummyHash) // anti timing-oracle
 		return nil, nil, httpx.Unauthorized("kode sekolah atau kredensial salah")
 	}
 	if status != "active" || !VerifyPassword(in.Password, pwHash) {
@@ -399,12 +412,18 @@ type GuestLoginInput struct {
 	NIS       string `json:"nis"`
 }
 
-// GuestLogin: kode ujian + token -> tenant via token global; cocokkan siswa (NIS / nama+kelas); bila tidak cocok buat peserta tamu.
+// GuestLogin: kode ujian + token -> tenant via token global; cocokkan siswa terdaftar via NIS;
+// bila tidak cocok buat peserta tamu. Token 6–12 char; pembatasan per token AND per IP.
 func (s *Service) GuestLogin(ctx context.Context, in GuestLoginInput, ip, ua, deviceCookie string) (*TokenPair, map[string]any, error, string) {
 	key := "guest:" + strings.ToUpper(in.Token) + "|" + ip
 	ok, _ := s.Limiter.Allow(ctx, key, 20, 10*time.Minute)
 	if !ok {
 		return nil, nil, httpx.TooManyRequests("terlalu banyak percobaan token, coba lagi nanti"), ""
+	}
+	// Pembatasan per IP asli (bukan per token yang ditebak) agar brute-force
+	// token ujian tetap ter-throttle: 60 percobaan / 10 menit per IP.
+	if ok, _ := s.Limiter.Allow(ctx, "guestip|"+ip, 60, 10*time.Minute); !ok {
+		return nil, nil, httpx.TooManyRequests("terlalu banyak percobaan dari perangkat ini, coba lagi nanti"), ""
 	}
 	in.Token = strings.ToUpper(strings.TrimSpace(in.Token))
 	var tenantID, examID string
@@ -438,24 +457,27 @@ func (s *Service) GuestLogin(ctx context.Context, in GuestLoginInput, ip, ua, de
 		return nil, nil, err, ""
 	}
 
-	// pencocokan siswa: NIS dulu, lalu nama+kelas ternormalisasi (FR-1.3)
+	// P0 (anti-impersonasi): siswa terdaftar dicocokkan HANYA lewat NIS.
+	// Nama+kelas saja tidak lagi menerbitkan sesi sebagai siswa terdaftar —
+	// token ujian dipakai bersama semua peserta, sehingga nama+kelas dapat
+	// dipakai untuk mengerjakan ujian atas nama siswa lain. Bila tidak cocok,
+	// buat peserta tamu (FR-1.3 tetap berjalan untuk tamu).
 	var studentID string
 	nameNorm := platform.NormalizeName(in.Name)
-	err = s.DB.WithTenantTx(ctx, tenantID, func(tx pgx.Tx) error {
-		if in.NIS != "" {
-			if err := tx.QueryRow(ctx,
+	matched := false
+	if in.NIS != "" {
+		err = s.DB.WithTenantTx(ctx, tenantID, func(tx pgx.Tx) error {
+			return tx.QueryRow(ctx,
 				`SELECT id FROM students WHERE tenant_id=$1 AND nis=$2 AND is_guest=false AND status='active'`,
-				tenantID, in.NIS).Scan(&studentID); err == nil {
-				return nil
-			}
+				tenantID, in.NIS).Scan(&studentID)
+		})
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil, err, ""
 		}
-		return tx.QueryRow(ctx,
-			`SELECT s.id FROM students s JOIN classes c ON c.id = s.class_id
-			 WHERE s.tenant_id=$1 AND s.name_normalized=$2 AND c.name=$3 AND s.is_guest=false AND s.status='active' LIMIT 1`,
-			tenantID, nameNorm, in.ClassName).Scan(&studentID)
-	})
+		matched = err == nil
+	}
 	isGuest := false
-	if err != nil {
+	if !matched {
 		// buat peserta tamu, periksa batas tier (FR-3.3b)
 		isGuest = true
 		err = s.DB.WithTenantTx(ctx, tenantID, func(tx pgx.Tx) error {
@@ -514,9 +536,22 @@ func hashDevice(d string) string {
 // --- Undangan guru (FR-1.5) ---
 
 func (s *Service) InviteTeacher(ctx context.Context, tenantID, actorID, email, role string, classIDs []string) error {
+	if role != "teacher" && role != "owner" {
+		return httpx.BadRequest(httpx.CodeValidation, "role tidak valid")
+	}
 	ott := randomToken()
 	payload := map[string]any{"role": role, "class_ids": classIDs}
 	return s.DB.WithTenantTx(ctx, tenantID, func(tx pgx.Tx) error {
+		// semua class_id harus benar-benar milik tenant ini (anti IDOR)
+		for _, cid := range classIDs {
+			var ok bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM classes WHERE tenant_id=$1 AND id=$2)`, tenantID, cid).Scan(&ok); err != nil {
+				return err
+			}
+			if !ok {
+				return httpx.BadRequest(httpx.CodeValidation, "kelas tidak ditemukan pada tenant ini")
+			}
+		}
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO one_time_tokens (tenant_id, email, purpose, token_hash, payload, expires_at)
 			 VALUES ($1,$2,'teacher_invite',$3,$4,$5)`,
@@ -615,4 +650,88 @@ func (s *Service) Me(ctx context.Context, userID string) (map[string]any, error)
 		return nil
 	})
 	return out, err
+}
+
+// --- Kelola guru oleh owner (FR-1.5): daftar guru + penugasan kelas ---
+
+// ListTeachers mengembalikan daftar user tenant (owner & teacher) beserta kelas yang di-assign.
+func (s *Service) ListTeachers(ctx context.Context, tenantID string) ([]map[string]any, error) {
+	var out []map[string]any
+	err := s.DB.WithTenantTx(ctx, tenantID, func(tx pgx.Tx) error {
+		rws, err := tx.Query(ctx,
+			`SELECT u.id, u.name, u.email, u.role, u.status, u.last_login_at,
+			        COALESCE((SELECT jsonb_agg(c.name ORDER BY c.name) FROM teacher_class_assignments tca JOIN classes c ON c.id=tca.class_id WHERE tca.user_id=u.id), '[]')
+			 FROM users u WHERE u.tenant_id=$1 ORDER BY u.role, u.name`, tenantID)
+		if err != nil {
+			return err
+		}
+		defer rws.Close()
+		for rws.Next() {
+			var id, name, email, role, status string
+			var lastLogin *time.Time
+			var classes []byte
+			if err := rws.Scan(&id, &name, &email, &role, &status, &lastLogin, &classes); err != nil {
+				return err
+			}
+			out = append(out, map[string]any{"id": id, "name": name, "email": email, "role": role, "status": status, "last_login_at": lastLogin, "classes": json.RawMessage(classes)})
+		}
+		return rws.Err()
+	})
+	if out == nil {
+		out = []map[string]any{}
+	}
+	return out, err
+}
+
+// SetTeacherClasses mengganti daftar kelas untuk teacher (owner-only, divalidasi di handler).
+func (s *Service) SetTeacherClasses(ctx context.Context, tenantID, actorID, userID string, classIDs []string) error {
+	return s.DB.WithTenantTx(ctx, tenantID, func(tx pgx.Tx) error {
+		var role string
+		if err := tx.QueryRow(ctx, `SELECT role FROM users WHERE tenant_id=$1 AND id=$2`, tenantID, userID).Scan(&role); err != nil {
+			return httpx.NotFound("user tidak ditemukan")
+		}
+		if role != "teacher" {
+			return httpx.BadRequest(httpx.CodeValidation, "hanya guru yang bisa di-assign kelas")
+		}
+		for _, cid := range classIDs {
+			var ok bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM classes WHERE tenant_id=$1 AND id=$2)`, tenantID, cid).Scan(&ok); err != nil {
+				return err
+			}
+			if !ok {
+				return httpx.BadRequest(httpx.CodeValidation, "kelas tidak ditemukan pada tenant ini")
+			}
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM teacher_class_assignments WHERE tenant_id=$1 AND user_id=$2`, tenantID, userID); err != nil {
+			return err
+		}
+		for _, cid := range classIDs {
+			if _, err := tx.Exec(ctx,
+				`INSERT INTO teacher_class_assignments (tenant_id, user_id, class_id) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`,
+				tenantID, userID, cid); err != nil {
+				return err
+			}
+		}
+		s.Audit.Log(ctx, tx, tenantID, "user", actorID, "teacher.classes", "user", userID, map[string]any{"class_ids": classIDs}, "")
+		return nil
+	})
+}
+
+// DisableUser menonaktifkan akun guru (owner tidak bisa dinonaktifkan sesama owner kecuali oleh super_admin).
+func (s *Service) DisableUser(ctx context.Context, tenantID, actorID, userID string) error {
+	return s.DB.WithTenantTx(ctx, tenantID, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE users SET status='disabled' WHERE tenant_id=$1 AND id=$2 AND role='teacher'`, tenantID, userID)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return httpx.NotFound("guru tidak ditemukan")
+		}
+		// cabut semua sesi aktif guru tersebut
+		if _, err := tx.Exec(ctx, `UPDATE refresh_tokens SET revoked_at=now() WHERE tenant_id=$1 AND user_id=$2 AND revoked_at IS NULL`, tenantID, userID); err != nil {
+			return err
+		}
+		s.Audit.Log(ctx, tx, tenantID, "user", actorID, "teacher.disable", "user", userID, nil, "")
+		return nil
+	})
 }

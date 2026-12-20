@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -20,7 +21,7 @@ func (g GoogleTokeninfoVerifier) Verify(ctx context.Context, idToken string) (st
 	if hc == nil {
 		hc = &http.Client{Timeout: 10 * time.Second}
 	}
-	url := "https://oauth2.googleapis.com/tokeninfo?id_token=" + idToken
+	url := "https://oauth2.googleapis.com/tokeninfo?id_token=" + url.QueryEscape(idToken)
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	resp, err := hc.Do(req)
 	if err != nil {
@@ -34,13 +35,22 @@ func (g GoogleTokeninfoVerifier) Verify(ctx context.Context, idToken string) (st
 		Sub           string `json:"sub"`
 		Email         string `json:"email"`
 		Aud           string `json:"aud"`
+		Iss           string `json:"iss"`
+		Exp           int64  `json:"exp"`
 		EmailVerified string `json:"email_verified"` // tokeninfo mengembalikan string "true"/"false"
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
 		return "", "", err
 	}
-	if g.ClientID != "" && !strings.EqualFold(payload.Aud, g.ClientID) {
+	// Verifikasi lokal tambahan selain tokeninfo: aud wajib cocok, iss & exp dicek.
+	if g.ClientID == "" || !strings.EqualFold(payload.Aud, g.ClientID) {
 		return "", "", fmt.Errorf("aud tidak cocok")
+	}
+	if payload.Iss != "accounts.google.com" && payload.Iss != "https://accounts.google.com" {
+		return "", "", fmt.Errorf("iss tidak dikenal")
+	}
+	if payload.Exp == 0 || time.Now().Unix() > payload.Exp {
+		return "", "", fmt.Errorf("token kedaluwarsa")
 	}
 	// B-09: jangan percaya akun Google dengan email belum terverifikasi.
 	if !strings.EqualFold(payload.EmailVerified, "true") {

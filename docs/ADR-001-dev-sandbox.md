@@ -23,7 +23,7 @@ yang dipakai selama pengembangan di sandbox, beserta alasannya. Semua penyimpang
 
 ## Yang TIDAK disimpangkan
 
-- Migrasi database 000001–000010 sama dengan PRD §18.6 (kecuali nilai tambahan `'mock'`
+- Migrasi database 000001–000013: 000001–000010 dari PRD §18.6 (kecuali nilai tambahan `'mock'` pada enum payment provider), ditambah 000011–000013 untuk penguatan (status tenant, outbox email, integritas)
   pada CHECK constraint seperti tabel di atas). Migrasi **000011** ditambahkan di luar PRD
   untuk menegakkan status tenant di RLS (lihat `rencana_update.md`, temuan `X-04`).
 - RLS PostgreSQL dengan `app.tenant_id` per transaksi, dua role DB (`flowcbt_app` /

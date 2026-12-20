@@ -115,26 +115,6 @@ export default function Layout() {
         </nav>
       </BottomSheet>
 
-      <style>{`
-        .t-sidebar { display: none; position: fixed; inset: 0 auto 0 0; width: 232px;
-          background: var(--surface); border-right: 1px solid var(--muted);
-          flex-direction: column; z-index: 20; }
-        .t-mobile-head { position: sticky; top: 0; z-index: 25; display: flex; align-items: center;
-          gap: 10px; padding: 10px 14px; background: var(--surface); border-bottom: 1px solid var(--muted); }
-        .t-main { padding: 18px 14px calc(76px + env(safe-area-inset-bottom)); max-width: 1100px; margin: 0 auto; }
-        .t-bottomnav { position: fixed; bottom: 0; left: 0; right: 0; z-index: 25;
-          display: flex; background: var(--surface); border-top: 1px solid var(--muted);
-          padding-bottom: env(safe-area-inset-bottom); }
-        .bnitem { flex: 1; display: grid; justify-items: center; align-content: center; gap: 3px; min-height: 48px; padding: 7px 2px 6px;
-          font-size: 10.5px; font-weight: 600; color: var(--text-faint); text-decoration: none; border: 0; background: transparent; cursor: pointer; }
-        .bnitem.active { color: var(--brand-600); }
-        .bnitem .icon { width: 19px; height: 19px; }
-        @media (min-width: 1025px) {
-          .t-sidebar { display: flex; }
-          .t-mobile-head, .t-bottomnav { display: none; }
-          .t-main { margin-left: 232px; padding: 28px 32px 48px; }
-        }
-      `}</style>
     </div>
   );
 }

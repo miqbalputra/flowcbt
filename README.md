@@ -6,11 +6,11 @@ Implementasi aplikasi sesuai PRD v1.3: **Golang + PostgreSQL 16 (RLS) + React PW
 
 ```
 flowcbt/
-├── backend/            # Go API (chi + pgx), migrasi 000001–000010, unit+integration test
+├── backend/            # Go API (chi + pgx), migrasi 000001–000013, unit+integration test
 │   ├── cmd/api         # server HTTP :8080
 │   ├── cmd/worker      # ticker: auto-submit attempt kedaluwarsa + retensi/purge 7 hari
 │   ├── cmd/migrate     # golang-migrate runner
-│   ├── db/migrations/  # 10 migrasi up/down (verbatim dari PRD §18.6)
+│   ├── db/migrations/  # 13 migrasi up/down (PRD §18.6 + penguatan lanjutan)
 │   └── internal/       # auth, classroom, student, questionbank, exam, attempt,
 │                       # grading, report, realtime(SSE), billing, retention, admin, ...
 ├── web/                # pnpm workspace
@@ -30,7 +30,7 @@ make dev-pg                       # aktif di 127.0.0.1:55432, db flowcbt
 
 export DATABASE_URL='postgres://postgres:postgres@127.0.0.1:55432/flowcbt?sslmode=disable'
 export APP_ENV=dev                # dev: email otomatis terverifikasi, mailer = log
-make migrate                      # terapkan 10 migrasi
+make migrate                      # terapkan semua migrasi
 make api                          # API di :8080   (env: HTTP_ADDR)
 make worker                       # auto-submit + retensi (ganti asynq saat deploy, lihat ADR-001)
 
@@ -92,7 +92,7 @@ Buat resource sekali-jalan (one-off / job) dari repositori ini:
 
 - **Repo/branch:** repo GitHub ini, branch `main`
 - **Dockerfile:** `backend/Dockerfile.api`
-- **Command override:** `./migrate -dir db/migrations up` (binary `migrate` sudah ada di image api)
+- **Command override:** `go run ./cmd/migrate -dir db/migrations up` (dijalankan dari image `golang:1.26-alpine` dengan repo di-mount, karena image api hanya berisi binary `/api`)
 - **Env:**
 
 | Env | Nilai |
@@ -179,7 +179,7 @@ Lalu uji manual: register admin sekolah → verifikasi email (cek inbox SMTP) �
 ## Akun & peran
 - **Guru/admin**: register membuat tenant baru + trial (batas siswa & kuota ujian).
 - **Siswa**: login dengan NIS/akun sekolah, atau **mode tamu** dengan token ujian 6 karakter.
-- **Platform admin**: endpoint `/api/v1/admin/*` (butuh role `platform_admin`).
+- **Platform admin**: endpoint `/api/v1/admin/*` (butuh role `super_admin`).
 
 ## Sorotan yang sudah diverifikasi (AC)
 

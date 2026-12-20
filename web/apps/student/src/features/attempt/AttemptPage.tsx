@@ -26,6 +26,7 @@ export default function AttemptPage() {
     try { return localStorage.getItem('flowcbt-student-name') || 'Siswa'; } catch { return 'Siswa'; }
   });
   const seqRef = useRef(0);
+  const announcedRef = useRef<Set<number>>(new Set()); // ambang waktu yang sudah diumumkan ke screen reader
   const clockRef = useRef<ServerClock | null>(null);
   const startedPerfRef = useRef(0);
 
@@ -309,7 +310,17 @@ export default function AttemptPage() {
             {fmtDuration((left || 0) / 1000)}
           </span>
           <span className="sr-only" aria-live="assertive">
-            {left !== null && [600000, 300000, 60000].includes(left) ? `Sisa waktu ${fmtDuration(left / 1000)}` : ''}
+            {(() => {
+              // umumkan saat melewati ambang (bukan saat sama persis ms-nya)
+              if (left === null) return '';
+              for (const th of [600000, 300000, 60000]) {
+                if (left <= th && left > th - 1000 && !announcedRef.current.has(th)) {
+                  announcedRef.current.add(th);
+                  return `Sisa waktu ${fmtDuration(th / 1000)}`;
+                }
+              }
+              return '';
+            })()}
           </span>
         </div>
         <div className="e-right">
