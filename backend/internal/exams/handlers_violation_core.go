@@ -10,6 +10,7 @@ import (
 
 	"flowcbt/backend/internal/ctxinfo"
 	"flowcbt/backend/internal/grading"
+	"flowcbt/backend/internal/httpx"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -30,6 +31,10 @@ func violationCore(ctx context.Context, tx pgx.Tx, tenantID string,
 			return nil, err
 		}
 		return resp, nil
+	}
+	// Guard database terbaru sebelum INSERT: status aktif dan deadline wajib ada.
+	if err := requireMutableAttempt(ctx, tx, a.ID); err != nil {
+		return nil, err
 	}
 	var startedAt *time.Time
 	if req.StartedAt != "" {
@@ -54,18 +59,22 @@ func violationCore(ctx context.Context, tx pgx.Tx, tenantID string,
 			a.ID, np-a.PenaltyPoints, req.ClientEventID); err != nil {
 			return nil, err
 		}
-		if _, err := tx.Exec(ctx,
-			`UPDATE attempts SET penalty_points=$2 WHERE id=$1`, a.ID, np); err != nil {
+		penaltyTag, err := tx.Exec(ctx,
+			`UPDATE attempts SET penalty_points=$2
+			 WHERE id=$1 AND status IN ('in_progress','pending_sync') AND deadline_at IS NOT NULL`, a.ID, np)
+		if err != nil {
 			return nil, err
+		}
+		if penaltyTag.RowsAffected() != 1 {
+			if err := requireMutableAttempt(ctx, tx, a.ID); err != nil {
+				return nil, err
+			}
+			return nil, httpx.NewErr(http.StatusConflict, "ATTEMPT_NOT_ACTIVE", "Attempt berubah sebelum penalti dipersist")
 		}
 		a.PenaltyPoints = np
 	}
 	if err := violationState(ctx, tx, a, ac, resp); err != nil {
 		return nil, err
-	}
-	// cheating_status mengikuti kalkulasi total (AC-8)
-	if resp.CheatingStatus != a.CheatingStatus {
-		a.CheatingStatus = resp.CheatingStatus
 	}
 	return resp, nil
 }
@@ -94,10 +103,13 @@ func (m *Module) violationFromEvent(ctx context.Context, tx pgx.Tx,
 	if err != nil {
 		return nil, err
 	}
-	// Auto-submit dari antrean (AC-8): finalisasi sekarang.
+	// Auto-submit dari antrean (AC-8): error finalisasi tidak boleh disembunyikan.
 	if resp != nil && resp.ShouldAutoSubmit && resp.AttemptActive {
-		_, _ = finalizeAttempt(ctx, tx, tenantID, a, e, nowTS())
-		a.Status = "submitted"
+		res, err := finalizeAttempt(ctx, tx, tenantID, a, e, nowTS())
+		if err != nil {
+			return nil, err
+		}
+		a.Status = res.Status
 	}
 	return resp, nil
 }

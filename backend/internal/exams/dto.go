@@ -246,11 +246,17 @@ type syncEventReq struct {
 	// flag, nav, violation (pelanggaran antrean offline) dan submit (AC-4).
 	// Tanpa violation/submit di sini validator menolak batch → antrean
 	// offline macet dengan 400 padahal handler sudah mendukung.
-	Type       string         `json:"type" validate:"required,oneof=answer flag nav violation submit"`
-	QuestionID string         `json:"question_id" validate:"omitempty,uuid"`
+	Type string `json:"type" validate:"required,oneof=answer flag nav violation submit"`
+	// Wajib untuk answer/flag tetapi divalidasi per event di handler agar
+	// rejection tidak menggagalkan seluruh batch.
+	QuestionID string         `json:"question_id"`
 	Payload    syncPayloadReq `json:"payload"`
-	ClientTS   int64          `json:"client_ts"` // epoch ms
-	Seq        int64          `json:"seq"`
+	ClientTS   int64          `json:"client_ts"` // epoch ms; bukti pendukung, bukan otoritas server
+	// ClientElapsedMS opsional per event dan merupakan bagian envelope asli yang
+	// diverifikasi saat replay. Jangan mengisinya dari elapsed batch transport;
+	// nilainya tidak pernah menjadi otoritas deadline server.
+	ClientElapsedMS int64 `json:"client_elapsed_ms"`
+	Seq             int64 `json:"seq"`
 }
 
 // syncPayloadReq payload event: jawaban &/atau tanda ragu.
@@ -262,12 +268,18 @@ type syncPayloadReq struct {
 	VType     string `json:"violation_type"`
 	StartedAt string `json:"started_at"`
 	DurMS     int    `json:"duration_ms"`
+	// Submit offline menyimpan elapsed monotonic final di payload. Field ini
+	// bagian payload persist klien dan dibandingkan ketat saat replay; batch
+	// transport tidak boleh menimpanya. Bukan pengganti deadline server.
+	ClientElapsedMS int64 `json:"client_elapsed_ms"`
 }
 
 // syncReq body POST /student/attempts/{attemptID}/answers:sync.
 type syncReq struct {
-	Events          []syncEventReq `json:"events" validate:"required,min=1,max=200,dive"`
-	ClientElapsedMS int64          `json:"client_elapsed_ms"`
+	Events []syncEventReq `json:"events" validate:"required,min=1,max=200,dive"`
+	// Metadata transport saat flush. Nilai ini boleh berubah antar retry dan
+	// tidak masuk client_hash maupun payload final setiap event.
+	ClientElapsedMS int64 `json:"client_elapsed_ms"`
 }
 
 // syncReject satu event ditolak server (AC-5).

@@ -48,7 +48,7 @@ export default function Forgot() {
         <div className="text-xs rounded-lg p-3 bg-warn-soft text-warn break-all">
           Mode dev — token reset:{' '}
           <Link to={`/reset-password?token=${encodeURIComponent(resetToken)}`} className="underline font-medium">
-            lanjut atur password →
+            lanjut atur password
           </Link>
         </div>
       )}

@@ -5,10 +5,12 @@
 package exams
 
 import (
+	"context"
 	"net/http"
 	"time"
 
 	"flowcbt/backend/internal/ctxinfo"
+	"flowcbt/backend/internal/examaccess"
 	"flowcbt/backend/internal/httpx"
 
 	"github.com/jackc/pgx/v5"
@@ -28,9 +30,12 @@ type examRulesView struct {
 }
 
 type studentExamView struct {
-	ID                 string        `json:"id"`
-	Name               string        `json:"name"`
-	SubjectName        string        `json:"subject_name"`
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	SubjectName string `json:"subject_name"`
+	// ExamCode hanya dikembalikan setelah endpoint menegakkan autentikasi,
+	// enrollment/assignment, publikasi, jadwal, dan mode login. Field yang sama
+	// memang sudah menjadi bagian kontrak daftar ujian resmi peserta.
 	ExamCode           string        `json:"exam_code"`
 	OpenAt             time.Time     `json:"open_at"`
 	CloseAt            time.Time     `json:"close_at"`
@@ -47,6 +52,38 @@ type studentExamView struct {
 	Rules              examRulesView `json:"rules"`
 }
 
+// studentExamWindowError menegakkan publikasi dan jadwal sebelum metadata
+// ujian dikembalikan. Pesan tidak memuat exam_code/token.
+func studentExamWindowError(e *examRecord, now time.Time) error {
+	if e.Status != "published" {
+		return httpx.NewErr(http.StatusForbidden, "NOT_OPEN", "Ujian tidak sedang terbuka")
+	}
+	if now.Before(e.OpenAt) {
+		return httpx.NewErr(http.StatusForbidden, "NOT_OPEN", "Ujian belum dibuka")
+	}
+	if now.After(e.CloseAt) {
+		return httpx.NewErr(http.StatusForbidden, "EXAM_CLOSED", "Waktu ujian sudah ditutup")
+	}
+	return nil
+}
+
+// ensureStudentExamAssignment mempertahankan helper lama untuk pemanggil yang
+// sudah memeriksa login_mode. Gate otoritatif berada di internal/examaccess.
+func ensureStudentExamAssignment(ctx context.Context, tx pgx.Tx, examID, studentID string, classID *string, isGuest bool) error {
+	return examaccess.EnsureStudentExam(ctx, tx,
+		examaccess.Exam{ID: examID, LoginMode: "both"},
+		examaccess.Student{ID: studentID, ClassID: classID, IsGuest: isGuest})
+}
+
+// ensureStudentExamLoginAndAssignment adalah adapter detail/start/snapshot ke
+// gate bersama yang juga dipakai list dan media bank soal.
+func ensureStudentExamLoginAndAssignment(ctx context.Context, tx pgx.Tx, e *examRecord,
+	studentID string, classID *string, isGuest bool) error {
+	return examaccess.EnsureStudentExam(ctx, tx,
+		examaccess.Exam{ID: e.ID, LoginMode: e.LoginMode},
+		examaccess.Student{ID: studentID, ClassID: classID, IsGuest: isGuest})
+}
+
 // studentExam GET /student/exams/{examID}
 func (m *Module) studentExam(w http.ResponseWriter, r *http.Request) {
 	tenantID, okT := m.tenant(w, r)
@@ -59,13 +96,39 @@ func (m *Module) studentExam(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sid := ctxinfo.StudentID(r.Context())
+	if sid == "" {
+		httpx.Error(w, httpx.ErrUnauthorized)
+		return
+	}
 	ctx := r.Context()
 	var out studentExamView
 	err = m.a.DB.WithTenant(ctx, tenantID, func(tx pgx.Tx) error {
+		// Reset juga pada retry transaksi agar metadata dari callback yang
+		// gagal tidak pernah terbawa ke respons berikutnya.
+		out = studentExamView{}
+		now := nowTS()
 		e, err := loadExam(ctx, tx, examID)
 		if err != nil {
 			return err
 		}
+		if err := studentExamWindowError(e, now); err != nil {
+			return err
+		}
+
+		var isGuest bool
+		var classID *string
+		if err := tx.QueryRow(ctx, `
+			SELECT is_guest, class_id::text FROM students
+			WHERE id=$1 AND status='active'`, sid).Scan(&isGuest, &classID); err != nil {
+			if err == pgx.ErrNoRows {
+				return httpx.NewErr(http.StatusForbidden, "FORBIDDEN", "Peserta tidak aktif")
+			}
+			return err
+		}
+		if err := ensureStudentExamLoginAndAssignment(ctx, tx, e, sid, classID, isGuest); err != nil {
+			return err
+		}
+
 		ac := e.antiCheat()
 		out = studentExamView{
 			ID: e.ID, Name: e.Name, SubjectName: e.SubjectName, ExamCode: e.ExamCode,
@@ -82,14 +145,16 @@ func (m *Module) studentExam(w http.ResponseWriter, r *http.Request) {
 			},
 		}
 		if e.QuestionSetVersionID != "" {
-			_ = tx.QueryRow(ctx, `
+			if err := tx.QueryRow(ctx, `
 				SELECT COUNT(1), COALESCE(SUM(points),0) FROM questions WHERE set_version_id=$1`,
-				e.QuestionSetVersionID).Scan(&out.QuestionCount, &out.TotalPoints)
+				e.QuestionSetVersionID).Scan(&out.QuestionCount, &out.TotalPoints); err != nil {
+				return err
+			}
 		}
-		if sid != "" {
-			_ = tx.QueryRow(ctx, `
-				SELECT COUNT(1) FROM attempts WHERE exam_id=$1 AND student_id=$2`,
-				examID, sid).Scan(&out.AttemptsUsed)
+		if err := tx.QueryRow(ctx, `
+			SELECT COUNT(1) FROM attempts WHERE exam_id=$1 AND student_id=$2`,
+			examID, sid).Scan(&out.AttemptsUsed); err != nil {
+			return err
 		}
 		return nil
 	})

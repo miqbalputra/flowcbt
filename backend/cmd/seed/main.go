@@ -5,26 +5,47 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand"
+	"os"
 	"strconv"
+	"strings"
 	"time"
 
+	"flowcbt/backend/cmd/internal/runtimeconfig"
 	"flowcbt/backend/internal/auth"
 	"flowcbt/backend/internal/config"
 	"flowcbt/backend/internal/db"
 )
 
+// migrateSeedWithAppURL adalah seam test; produksi meneruskan admin dan app
+// DSN dari Config yang sama agar bootstrap dan pool tidak membaca env berbeda.
+var migrateSeedWithAppURL = db.MigrateWithAppURL
+
+func migrateSeed(ctx context.Context, cfg *config.Config) error {
+	return migrateSeedWithAppURL(ctx, cfg.DatabaseURL, cfg.DatabaseAppURL, db.EmbeddedMigrations(), slog.Default())
+}
+
 // Seeder demo data FlowCBT — jalankan: go run ./cmd/seed
+// Utilitas ini untuk development; deadline mencakup migrasi, koneksi, dan seed.
 func main() {
 	cfg := config.Load()
-	ctx := context.Background()
-	if err := db.Migrate(ctx, cfg.DatabaseURL, db.EmbeddedMigrations(), slog.Default()); err != nil {
-		slog.Error("migrasi", "err", err)
-		return
+	if err := runtimeconfig.FailFast(cfg); err != nil {
+		slog.Error("tolak seed", "err", err)
+		os.Exit(1)
 	}
-	d, err := db.Connect(ctx, cfg.DatabaseURL, cfg.DatabaseAppURL)
+	if err := auth.ConfigureArgon2Concurrency(cfg.Argon2Concurrency); err != nil {
+		slog.Error("ARGON2_CONCURRENCY tidak valid", "err", err)
+		os.Exit(1)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), seedTimeout())
+	defer cancel()
+	if err := migrateSeed(ctx, cfg); err != nil {
+		slog.Error("migrasi", "err", err)
+		os.Exit(1)
+	}
+	d, err := db.ConnectWithPoolConfig(ctx, cfg.DatabaseURL, cfg.DatabaseAppURL, cfg.DBPool)
 	if err != nil {
 		slog.Error("db", "err", err)
-		return
+		os.Exit(1)
 	}
 	defer d.Close()
 
@@ -246,4 +267,18 @@ func upper(s string) string {
 	return string(out)
 }
 
-var _ = time.Now
+func seedTimeout() time.Duration {
+	const fallback = 2 * time.Minute
+	raw := strings.TrimSpace(os.Getenv("STARTUP_TIMEOUT"))
+	if raw == "" {
+		return fallback
+	}
+	if value, err := time.ParseDuration(raw); err == nil && value > 0 {
+		return value
+	}
+	if seconds, err := strconv.Atoi(raw); err == nil && seconds > 0 {
+		return time.Duration(seconds) * time.Second
+	}
+	slog.Warn("STARTUP_TIMEOUT tidak valid; memakai default", "value", raw, "default", fallback)
+	return fallback
+}

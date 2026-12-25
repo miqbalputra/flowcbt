@@ -3,6 +3,7 @@
 import type { ComponentType } from 'react'
 import { IconGrid, IconCheck, IconSwap, IconKey, IconEdit } from '@/components/icons'
 import type { ApiError } from '@/lib/api'
+import { technicalDetail, userFacingErrorMessage } from '@/lib/messageCatalog'
 import { toast } from '@/components/toast'
 
 /** Bentuk longgar — bentuk respons backend tidak selalu diketahui pasti di FE */
@@ -32,21 +33,32 @@ export const qNext = (q: unknown): string | null => {
   return null
 }
 
-/** {data:[...], next_cursor?} → rows + cursor */
+/** {data:[...], next_cursor?|meta.next_cursor?} → rows + cursor.
+ * Beberapa modul menaruh cursor di root, sebagian di meta; keduanya didukung
+ * agar pagination tidak berhenti diam-diam pada halaman pertama. */
 export function unwrapList(res: unknown): { rows: Dict[]; next: string | null } {
   const o = asDict(res)
   const raw = o.data !== undefined ? o.data : o
-  const rows = Array.isArray(raw) ? raw.map(asDict) : []
-  const next = [o.next_cursor, asDict(raw).next_cursor].find(
-    v => typeof v === 'string' || (typeof v === 'number' && Number.isFinite(v)),
+  const rawDict = asDict(raw)
+  const rows = Array.isArray(raw)
+    ? raw.map(asDict)
+    : Array.isArray(rawDict.rows)
+      ? rawDict.rows.map(asDict)
+      : Array.isArray(rawDict.items)
+        ? rawDict.items.map(asDict)
+        : []
+  const meta = asDict(o.meta ?? rawDict.meta)
+  const next = [o.next_cursor, rawDict.next_cursor, meta.next_cursor].find(
+    v => (typeof v === 'string' && v.length > 0) || (typeof v === 'number' && Number.isFinite(v) && v > 0),
   )
-  return { rows, next: next === undefined || next === null ? null : String(next) }
+  return { rows, next: next === undefined || next === null || next === '' ? null : String(next) }
 }
 
 export function errMessage(e: unknown): string {
   const m = e as Partial<ApiError>
-  return m?.message || 'Terjadi kesalahan, coba lagi'
+  return userFacingErrorMessage(m, 'Terjadi kesalahan. Coba lagi.')
 }
+export { technicalDetail, userFacingErrorMessage }
 export const errCode = (e: unknown): string => (e as Partial<ApiError>)?.code || 'ERROR'
 
 /** Rp10.000 (PRD §11) */
@@ -55,16 +67,10 @@ export function fmtRp(n: unknown): string {
   if (!Number.isFinite(num)) return 'Rp0'
   return 'Rp' + num.toLocaleString('id-ID', { maximumFractionDigits: 0 })
 }
-export function fmtDate(s: unknown): string {
-  const d = new Date(String(s ?? ''))
-  return isNaN(d.getTime()) ? '—' : d.toLocaleDateString('id-ID', { day: 'numeric', month: 'short', year: 'numeric' })
-}
-export function fmtDateTime(s: unknown): string {
-  const d = new Date(String(s ?? ''))
-  return isNaN(d.getTime())
-    ? '—'
-    : d.toLocaleString('id-ID', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Jakarta' })
-}
+export {
+  GURU_TIME_ZONE, wibInputToIso, toWibInput,
+  fmtDate, fmtDateTime, fmtDateLong, fmtDayMonth, fmtTime, fmtYear,
+} from './time'
 /** durasi detik → "12 menit 30 detik" */
 export function fmtDuration(seconds: unknown): string {
   const s = Math.max(0, Math.round(Number(seconds) || 0))

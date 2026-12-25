@@ -5,10 +5,12 @@ package exams
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"flowcbt/backend/internal/grading"
@@ -180,9 +182,11 @@ func (m *Module) reportViolation(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 
-	var resp violationResp
+	var resp *violationResp
 	err = m.a.DB.WithTenant(ctx, tenantID, func(tx pgx.Tx) error {
-		a, err := loadAttemptOwned(ctx, tx, r, attemptID)
+		// Reset pada retry agar response transaksi rollback tidak bocor.
+		resp = nil
+		a, err := loadAttemptOwnedForUpdate(ctx, tx, r, attemptID)
 		if err != nil {
 			return err
 		}
@@ -190,85 +194,23 @@ func (m *Module) reportViolation(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		ac := e.antiCheat()
-
-		// Attempt tidak sedang berjalan → hanya laporkan keadaan (tanpa efek).
-		if a.Status != "in_progress" && a.Status != "pending_sync" {
-			return violationState(ctx, tx, a, ac, &resp)
-		}
-
-		// Anti-cheat mati → pelanggaran tidak dicatat.
-		if !ac.Enabled {
-			return violationState(ctx, tx, a, ac, &resp)
-		}
-
-		// Idempoten: (attempt_id, client_event_id) unik (AC-3, migrasi 0005).
-		var startedAt *time.Time
-		if req.StartedAt != "" {
-			if t, perr := time.Parse(time.RFC3339, req.StartedAt); perr == nil {
-				startedAt = &t
-			}
-		}
-		tag, err := tx.Exec(ctx, `
-			INSERT INTO attempt_violations(tenant_id, attempt_id, type, started_at, duration_ms, penalty_applied, client_event_id)
-			VALUES ($1,$2,$3,$4,$5,0,$6)
-			ON CONFLICT (attempt_id, client_event_id) DO NOTHING`,
-			tenantID, a.ID, req.Type, startedAt, req.DurationMS, req.ClientEventID)
-		if err != nil {
-			return err
-		}
-		if tag.RowsAffected() > 0 {
-			// Penalti bertambah satu pelanggaran (WAJIB internal/grading).
-			np := grading.ApplyPenalty(a.PenaltyPoints, ac.PenaltyPoints, 1, ac.MaxPenalty)
-			if _, err := tx.Exec(ctx,
-				`UPDATE attempt_violations SET penalty_applied=$2
-				 WHERE attempt_id=$1 AND client_event_id=$3`,
-				a.ID, np-a.PenaltyPoints, req.ClientEventID); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(ctx,
-				`UPDATE attempts SET penalty_points=$2 WHERE id=$1`, a.ID, np); err != nil {
-				return err
-			}
-			a.PenaltyPoints = np
-		}
-
-		// Status kecurangan berdasarkan total pelanggaran aktif (AC-8).
-		var total int
-		if err := tx.QueryRow(ctx, `
-			SELECT COUNT(1) FROM attempt_violations WHERE attempt_id=$1 AND cancelled=false`, a.ID).
-			Scan(&total); err != nil {
-			return err
-		}
-		newStatus := a.CheatingStatus
-		switch {
-		case total >= ac.FlagThreshold:
-			newStatus = "flagged"
-		case total >= 1:
-			if a.CheatingStatus == "none" {
-				newStatus = "warned"
-			} else {
-				newStatus = a.CheatingStatus
-			}
-		}
-		if newStatus != a.CheatingStatus {
-			if _, err := tx.Exec(ctx,
-				`UPDATE attempts SET cheating_status=$2 WHERE id=$1`, a.ID, newStatus); err != nil {
-				return err
-			}
-			a.CheatingStatus = newStatus
-		}
-		return violationState(ctx, tx, a, ac, &resp)
+		var coreErr error
+		resp, coreErr = violationCore(ctx, tx, tenantID, a, e, req)
+		return coreErr
 	})
 	if err != nil {
 		httpx.Error(w, err)
+		return
+	}
+	if resp == nil {
+		httpx.Error(w, httpx.NewErr(http.StatusInternalServerError, "INTERNAL", "Status pelanggaran tidak tersedia"))
 		return
 	}
 
 	// Auto-submit bila threshold tercapai (AC-8) — tx terpisah kecil.
 	if resp.ShouldAutoSubmit && resp.AttemptActive {
 		err = m.a.DB.WithTenant(r.Context(), tenantID, func(tx pgx.Tx) error {
-			a, err := loadAttempt(r.Context(), tx, attemptID)
+			a, err := loadAttemptForUpdate(r.Context(), tx, attemptID)
 			if err != nil {
 				return err
 			}
@@ -281,7 +223,7 @@ func (m *Module) reportViolation(w http.ResponseWriter, r *http.Request) {
 			}
 			autoID := "auto-submit-" + a.ID
 			if _, err := insertSubmitEvent(r.Context(), tx, tenantID, a.ID, autoID,
-				"auto_submit", map[string]any{"trigger": "anti_cheat"}); err != nil {
+				"auto_submit", map[string]any{"trigger": "anti_cheat"}, nil); err != nil {
 				return err
 			}
 			if _, err := finalizeAttempt(r.Context(), tx, tenantID, a, e, nowTS()); err != nil {
@@ -297,15 +239,65 @@ func (m *Module) reportViolation(w http.ResponseWriter, r *http.Request) {
 	httpx.OK(w, map[string]any{"data": resp})
 }
 
-// violationState isi ringkasan respons pelanggaran dari keadaan attempt.
+// cheatingStatusForTotal menghitung transisi satu arah. Disqualified adalah
+// keputusan terminal staf dan tidak pernah ditimpa oleh hitungan otomatis.
+func cheatingStatusForTotal(current string, total int, ac AntiCheat) string {
+	if current == "disqualified" {
+		return current
+	}
+	if current == "" {
+		current = "none"
+	}
+	threshold := ac.FlagThreshold
+	if threshold <= 0 {
+		threshold = 1
+	}
+	switch {
+	case total >= threshold:
+		return "flagged"
+	case total >= 1 && current == "none":
+		return "warned"
+	default:
+		return current
+	}
+}
+
+// violationState menghitung total dan mempersist transisi status dalam tx yang
+// sama untuk jalur online maupun offline. Attempt final/anti-cheat mati hanya
+// dibaca; tidak ada efek samping pada jalur tersebut.
 func violationState(ctx context.Context, tx pgx.Tx, a *attemptRecord, ac AntiCheat, resp *violationResp) error {
+	if attemptAcceptsMutations(a.Status) && ac.Enabled {
+		if err := requireAttemptDeadline(a); err != nil {
+			return err
+		}
+	}
 	var total int
 	if err := tx.QueryRow(ctx, `
 		SELECT COUNT(1) FROM attempt_violations WHERE attempt_id=$1 AND cancelled=false`, a.ID).
 		Scan(&total); err != nil {
 		return err
 	}
+	nextStatus := cheatingStatusForTotal(a.CheatingStatus, total, ac)
+	if attemptAcceptsMutations(a.Status) && ac.Enabled && nextStatus != a.CheatingStatus {
+		tag, err := tx.Exec(ctx, `
+			UPDATE attempts SET cheating_status=$2
+			WHERE id=$1 AND status IN ('in_progress','pending_sync') AND deadline_at IS NOT NULL`,
+			a.ID, nextStatus)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			if err := requireMutableAttempt(ctx, tx, a.ID); err != nil {
+				return err
+			}
+			return httpx.NewErr(http.StatusConflict, "CHEATING_STATUS_CONFLICT", "Status kecurangan berubah bersamaan; ulangi request")
+		}
+		a.CheatingStatus = nextStatus
+	}
 	threshold := ac.FlagThreshold
+	if threshold <= 0 {
+		threshold = 1
+	}
 	autoAt := ac.AutoSubmitAt
 	if autoAt <= 0 {
 		autoAt = threshold
@@ -313,9 +305,8 @@ func violationState(ctx context.Context, tx pgx.Tx, a *attemptRecord, ac AntiChe
 	resp.Violations = total
 	resp.TotalPenalty = a.PenaltyPoints
 	resp.CheatingStatus = a.CheatingStatus
-	resp.ShouldAutoSubmit = ac.Enabled && ac.AutoSubmit && total >= autoAt &&
-		(a.Status == "in_progress" || a.Status == "pending_sync")
-	resp.AttemptActive = a.Status == "in_progress" || a.Status == "pending_sync"
+	resp.ShouldAutoSubmit = ac.Enabled && ac.AutoSubmit && total >= autoAt && attemptAcceptsMutations(a.Status)
+	resp.AttemptActive = attemptAcceptsMutations(a.Status)
 	if total >= threshold {
 		resp.WarnLeft = 0
 	} else {
@@ -328,7 +319,77 @@ func violationState(ctx context.Context, tx pgx.Tx, a *attemptRecord, ac AntiChe
 // POST /student/attempts/{attemptID}/snapshots — multipart "photo" (FR-5.8)
 // ---------------------------------------------------------------------------
 
-const snapshotMaxBytes = 5 << 20 // 5 MB
+const (
+	snapshotMaxBytes               = 5 << 20 // 5 MB per foto
+	snapshotMultipartOverheadBytes = 1 << 20 // boundary/field lain
+	snapshotMaxBodyBytes           = snapshotMaxBytes + snapshotMultipartOverheadBytes
+	snapshotFormMemoryBytes        = 1 << 20 // sisanya memakai temp file
+)
+
+// prepareSnapshotMultipart memasang MaxBytesReader SEBELUM ParseMultipartForm.
+// Cleanup dikembalikan ke handler agar temp file tetap ada selama FormFile
+// dibaca, lalu selalu dihapus dengan MultipartForm.RemoveAll (termasuk error).
+func prepareSnapshotMultipart(w http.ResponseWriter, r *http.Request) (func(), error) {
+	r.Body = http.MaxBytesReader(w, r.Body, snapshotMaxBodyBytes)
+	cleanup := func() {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+		}
+	}
+	if err := r.ParseMultipartForm(snapshotFormMemoryBytes); err != nil {
+		cleanup()
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) || strings.Contains(err.Error(), "request body too large") {
+			return cleanup, httpx.NewErr(http.StatusRequestEntityTooLarge, "BODY_TOO_LARGE", "Total body unggahan melebihi batas")
+		}
+		return cleanup, httpx.NewErr(http.StatusBadRequest, "BAD_REQUEST", "Form unggahan tidak valid")
+	}
+	return cleanup, nil
+}
+
+// readSnapshotPhoto membatasi foto berdasarkan isi aktual, bukan hanya
+// header.Size yang dapat bernilai -1 atau tidak dapat dipercaya.
+func readSnapshotPhoto(r *http.Request) ([]byte, error) {
+	file, header, err := r.FormFile("photo")
+	if err != nil {
+		return nil, httpx.NewErr(http.StatusBadRequest, "BAD_REQUEST", "Berkas photo wajib ada")
+	}
+	defer file.Close()
+	if header.Size > snapshotMaxBytes {
+		return nil, httpx.NewErr(http.StatusRequestEntityTooLarge, "SNAPSHOT_TOO_LARGE", "Foto melebihi 5 MB")
+	}
+	buf, err := io.ReadAll(io.LimitReader(file, snapshotMaxBytes+1))
+	if err != nil {
+		return nil, httpx.NewErr(http.StatusBadRequest, "BAD_REQUEST", "Gagal membaca foto")
+	}
+	if int64(len(buf)) > snapshotMaxBytes {
+		return nil, httpx.NewErr(http.StatusRequestEntityTooLarge, "SNAPSHOT_TOO_LARGE", "Foto melebihi 5 MB")
+	}
+	return buf, nil
+}
+
+// snapshotObjectKey membentuk path dari konfigurasi, bukan dari working
+// directory atau path hardcoded.
+func snapshotObjectKey(uploadDir, tenantID, examID, attemptID, snapID, ext string) string {
+	return filepath.Join(uploadDir, tenantID, "exam-snapshots", examID, attemptID, snapID+ext)
+}
+
+// ensureSnapshotStudentAccess menerapkan gate list/detail/start pada media.
+// Pemanggil wajib menjalankannya sebelum newUUID/MkdirAll/WriteFile.
+func ensureSnapshotStudentAccess(ctx context.Context, tx pgx.Tx, e *examRecord, a *attemptRecord) error {
+	var isGuest bool
+	var classID *string
+	if err := tx.QueryRow(ctx, `
+		SELECT is_guest, class_id::text FROM students
+		WHERE id=$1 AND status='active'`, a.StudentID).
+		Scan(&isGuest, &classID); err != nil {
+		if err == pgx.ErrNoRows {
+			return httpx.NewErr(http.StatusForbidden, "FORBIDDEN", "Peserta tidak aktif")
+		}
+		return err
+	}
+	return ensureStudentExamLoginAndAssignment(ctx, tx, e, a.StudentID, classID, isGuest)
+}
 
 func (m *Module) uploadSnapshot(w http.ResponseWriter, r *http.Request) {
 	tenantID, okT := m.tenant(w, r)
@@ -344,23 +405,15 @@ func (m *Module) uploadSnapshot(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, httpx.ErrRateLimited)
 		return
 	}
-	if err := r.ParseMultipartForm(snapshotMaxBytes); err != nil {
-		httpx.Error(w, httpx.NewErr(http.StatusBadRequest, "BAD_REQUEST", "Form unggahan tidak valid"))
-		return
-	}
-	file, header, err := r.FormFile("photo")
+	cleanup, err := prepareSnapshotMultipart(w, r)
+	defer cleanup()
 	if err != nil {
-		httpx.Error(w, httpx.NewErr(http.StatusBadRequest, "BAD_REQUEST", "Berkas photo wajib ada"))
+		httpx.Error(w, err)
 		return
 	}
-	defer file.Close()
-	if header.Size > snapshotMaxBytes {
-		httpx.Error(w, httpx.NewErr(http.StatusBadRequest, "BAD_REQUEST", "Foto melebihi 5 MB"))
-		return
-	}
-	buf, err := io.ReadAll(io.LimitReader(file, snapshotMaxBytes+1))
-	if err != nil || len(buf) > snapshotMaxBytes {
-		httpx.Error(w, httpx.NewErr(http.StatusBadRequest, "BAD_REQUEST", "Foto melebihi 5 MB"))
+	buf, err := readSnapshotPhoto(r)
+	if err != nil {
+		httpx.Error(w, err)
 		return
 	}
 	ext := snapshotExt(buf)
@@ -386,9 +439,21 @@ func (m *Module) uploadSnapshot(w http.ResponseWriter, r *http.Request) {
 	}
 	var snapID string
 	var url string
+	var writtenObjectKey string
 	ctx := r.Context()
+	// Bila transaksi gagal/retry, jangan tinggalkan file orphan dari callback
+	// yang di-rollback. File yang berhasil di-commit tetap dipertahankan.
+	defer func() {
+		if err != nil && writtenObjectKey != "" {
+			_ = os.Remove(writtenObjectKey)
+		}
+	}()
 	err = m.a.DB.WithTenant(ctx, tenantID, func(tx pgx.Tx) error {
-		a, err := loadAttemptOwned(ctx, tx, r, attemptID)
+		if writtenObjectKey != "" {
+			_ = os.Remove(writtenObjectKey)
+			writtenObjectKey = ""
+		}
+		a, err := loadAttemptOwnedForUpdate(ctx, tx, r, attemptID)
 		if err != nil {
 			return err
 		}
@@ -396,16 +461,18 @@ func (m *Module) uploadSnapshot(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
+		// Media mengikuti kontrak list/detail/start dan berhenti sebelum file dibuat.
+		if err := ensureSnapshotStudentAccess(ctx, tx, e, a); err != nil {
+			return err
+		}
 		snapID, err = newUUID()
 		if err != nil {
 			return err
 		}
-		// Simpan ke disk lokal (CONVENTIONS.md: media modul lain; untuk snapshot
-		// proktor disimpan oleh modul ini agar garansi AC-4 tetap lokal).
-		objectKey := filepath.Join("data", "uploads", tenantID, "exam-snapshots",
-			a.ExamID, a.ID, snapID+ext)
-		dir := filepath.Dir(objectKey)
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+		// Simpan ke disk lokal di bawah UPLOAD_DIR yang dikonfigurasi.
+		objectKey := snapshotObjectKey(m.a.Cfg.UploadDir, tenantID, a.ExamID, a.ID, snapID, ext)
+		writtenObjectKey = objectKey
+		if err := os.MkdirAll(filepath.Dir(objectKey), 0o755); err != nil {
 			return err
 		}
 		// 0o600: hanya pemilik proses yang boleh membaca foto siswa.
@@ -419,6 +486,7 @@ func (m *Module) uploadSnapshot(w http.ResponseWriter, r *http.Request) {
 			VALUES ($1,$2,$3,now(),$4,$5) RETURNING id::text`,
 			tenantID, a.ID, objectKey, jsonRaw(flags), expires).Scan(&snapID); err != nil {
 			_ = os.Remove(objectKey)
+			writtenObjectKey = ""
 			return err
 		}
 		url = snapshotURL(e.ID, a.ID, snapID)

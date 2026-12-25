@@ -2,6 +2,7 @@
 // v3 "Portal Ujian": tiruan lembar ujian siswa — kepala lembar (judul + chip tipe/poin),
 // stimulus, batang soal, opsi bergaya kartu jawaban, dan catatan kunci untuk guru.
 import { Modal } from '@/components/modal'
+import { RichContent } from '@/components/RichContent'
 import { LETTERS, qtypeLabel, renderInline, renderRich, type QType, asDict } from '../types'
 import { IconCheck } from '@/components/icons'
 import type { Dict } from '../types'
@@ -45,14 +46,15 @@ export function QuestionPreview({
 
         <div className="space-y-3 p-3">
           {stimulusHtml && (
-            <div
+            <RichContent
+              scope="staff"
               className="rich-text rounded-md border border-border bg-canvas p-2.5 text-[13px] leading-relaxed"
-              dangerouslySetInnerHTML={{ __html: stimulusHtml }}
+              html={stimulusHtml}
             />
           )}
 
           {/* batang soal */}
-          <div className="rich-text text-sm leading-relaxed" dangerouslySetInnerHTML={{ __html: body }} />
+          <RichContent scope="staff" className="rich-text text-sm leading-relaxed" html={body} />
 
           {(type === 'pg' || type === 'pg_kompleks') && (
             <div className="space-y-2" role="group" aria-label="Pilihan jawaban">
@@ -74,9 +76,12 @@ export function QuestionPreview({
                     >
                       {label}
                     </span>
-                    <span
+                    <RichContent
+                      as="span"
+                      inline
+                      scope="staff"
                       className="min-w-0 flex-1 leading-relaxed"
-                      dangerouslySetInnerHTML={{ __html: renderInline(String(o.text ?? '')) }}
+                      html={renderInline(String(o.text ?? ''))}
                     />
                     {isKey && <IconCheck size={14} className="mt-0.5 shrink-0 text-success" />}
                   </div>
@@ -91,20 +96,24 @@ export function QuestionPreview({
               <div className="space-y-2">
                 <div className="section-label">Kolom kiri</div>
                 {pairs.map((p, i) => (
-                  <div
+                  <RichContent
                     key={`l-${i}`}
+                    inline
+                    scope="staff"
                     className="flex min-h-11 items-center gap-2 rounded-md border border-primary-line bg-primary-soft p-2.5 text-sm"
-                    dangerouslySetInnerHTML={{ __html: renderInline(String(p.left ?? '')) }}
+                    html={renderInline(String(p.left ?? ''))}
                   />
                 ))}
               </div>
               <div className="space-y-2">
                 <div className="section-label">Kolom kanan</div>
                 {pairs.map((p, i) => (
-                  <div
+                  <RichContent
                     key={`r-${i}`}
+                    inline
+                    scope="staff"
                     className="flex min-h-11 items-center gap-2 rounded-md border border-border-strong bg-surface p-2.5 text-sm"
-                    dangerouslySetInnerHTML={{ __html: renderInline(String(p.right ?? '')) }}
+                    html={renderInline(String(p.right ?? ''))}
                   />
                 ))}
               </div>

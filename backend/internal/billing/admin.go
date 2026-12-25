@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"flowcbt/backend/internal/ctxinfo"
+	"flowcbt/backend/internal/db"
 	"flowcbt/backend/internal/httpmw"
 	"flowcbt/backend/internal/httpx"
 
@@ -363,5 +364,9 @@ func (m *Module) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		"exams_published":  examsPublished,
 		"users_total":      usersTotal,
 		"payments_pending": paymentsPending,
+		"db_pools": map[string]*db.PoolMetrics{
+			"admin": db.SnapshotPoolMetrics(m.a.DB.Admin),
+			"app":   db.SnapshotPoolMetrics(m.a.DB.App),
+		},
 	}})
 }

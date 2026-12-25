@@ -5,18 +5,53 @@
 // Kontrak LAMA dipertahankan: prop (q, value, onChange, disabled) + AnswerValue.
 import { useState } from 'react'
 import type { FetchedQuestion } from '../types'
-import { htmlToText, renderRich } from '@/lib/sanitize'
+import { htmlToText, renderInline, renderRich } from '@/lib/sanitize'
+import RichContent from '@/components/RichContent'
+import { studentMediaLoader } from '../lib/student-media'
 import {
   IconBook,
   IconCheck,
   IconChevronDown,
   IconChevronUp,
+  IconRight,
   IconSwap,
   IconX,
 } from '@/components/icons'
 
 /** Bentuk jawaban lintas tipe: string, string[], atau map pasangan matching. */
 export type AnswerValue = string | string[] | Record<string, string> | null
+
+/** Student-only rich HTML boundary. Media always uses the session-coordinated
+ * account cache loader; no raw authenticated <img src> is rendered. */
+export function StudentRichContent({
+  text,
+  fallback = '',
+  inline = false,
+  className,
+}: {
+  text?: string | null
+  fallback?: string
+  inline?: boolean
+  className?: string
+}) {
+  const value = String(text ?? '')
+  const source = htmlToText(value).trim() || /<img\b/i.test(value) ? value : fallback
+  // Preserve the legacy plain-text inline path, but never use renderInline for
+  // markup: it would htmlToText() away <img>. RichContent unwraps one rich
+  // paragraph for inline options while retaining their media.
+  const hasMarkup = /<\/?[a-z][^>]*>/i.test(value)
+  const html = inline && !hasMarkup ? renderInline(source) : renderRich(source)
+  return (
+    <RichContent
+      html={html}
+      scope="student"
+      inline={inline}
+      as={inline ? 'span' : 'div'}
+      mediaLoader={studentMediaLoader}
+      className={className}
+    />
+  )
+}
 
 const LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
 
@@ -118,7 +153,12 @@ function McqList({
             className={cardCls(active, disabled)}
           >
             <LetterBox letter={LETTERS[i] ?? '·'} active={active} />
-            <span className="min-w-0 flex-1 break-words leading-relaxed">{htmlToText(o.text) || `Pilihan ${LETTERS[i]}`}</span>
+            <StudentRichContent
+              text={o.text}
+              fallback={`Pilihan ${LETTERS[i]}`}
+              inline
+              className="min-w-0 flex-1 break-words leading-relaxed"
+            />
             <ChoiceMark active={active} />
           </button>
         )
@@ -158,7 +198,12 @@ function McqComplexList({
             className={cardCls(active, disabled)}
           >
             <LetterBox letter={LETTERS[i] ?? '·'} active={active} />
-            <span className="min-w-0 flex-1 break-words leading-relaxed">{htmlToText(o.text) || `Pilihan ${LETTERS[i]}`}</span>
+            <StudentRichContent
+              text={o.text}
+              fallback={`Pilihan ${LETTERS[i]}`}
+              inline
+              className="min-w-0 flex-1 break-words leading-relaxed"
+            />
             <ChoiceMark active={active} multiple />
           </button>
         )
@@ -252,7 +297,7 @@ function MatchingPairs({
                   {i + 1}
                 </span>
                 <span className="min-w-0 flex-1 break-words leading-snug">
-                  {htmlToText(l.text)}
+                  <StudentRichContent text={l.text} inline />
                   {pairedTo && (
                     <span
                       className="ml-1 inline-block rounded-sm px-1 font-mono text-[11px] font-bold text-white align-middle"
@@ -262,7 +307,7 @@ function MatchingPairs({
                     </span>
                   )}
                 </span>
-                {sel && <span className="shrink-0 font-mono text-xs font-bold text-primary" aria-hidden>→…</span>}
+                {sel && <IconRight size={14} className="shrink-0 text-primary" aria-hidden />}
               </button>
             )
           })}
@@ -292,7 +337,7 @@ function MatchingPairs({
                 >
                   {String.fromCharCode(65 + ri)}
                 </span>
-                <span className="min-w-0 flex-1 break-words leading-snug">{htmlToText(r.text)}</span>
+                <StudentRichContent text={r.text} inline className="min-w-0 flex-1 break-words leading-snug" />
                 {taken && <IconCheck size={12} className="shrink-0 text-muted" />}
               </button>
             )
@@ -317,8 +362,10 @@ function MatchingPairs({
                     >
                       {i + 1} <IconSwap size={10} className="inline-block align-[-1px]" /> {String.fromCharCode(65 + ri)}
                     </span>
-                    <span className="min-w-0 flex-1 truncate text-muted">
-                      {htmlToText(l.text)} <IconSwap size={11} className="inline-block align-[-1px]" /> {htmlToText(right[ri]?.text ?? '')}
+                    <span className="min-w-0 flex-1 break-words text-muted">
+                      <StudentRichContent text={l.text} inline />{' '}
+                      <IconSwap size={11} className="inline-block align-[-1px]" />{' '}
+                      <StudentRichContent text={right[ri]?.text ?? ''} inline />
                     </span>
                     <button
                       type="button"
@@ -448,10 +495,9 @@ export function StimulusCard({ text, title = 'Wacana' }: { text?: string | null;
         <span aria-hidden className="text-muted">{open ? <IconChevronUp size={15} /> : <IconChevronDown size={15} />}</span>
       </button>
       {open && (
-        <div
+        <StudentRichContent
+          text={text}
           className="rich-text px-3.5 py-3 leading-relaxed"
-          // teks & format dari guru dibersihkan renderRich (allowlist, PRD §12)
-          dangerouslySetInnerHTML={{ __html: renderRich(text) }}
         />
       )}
     </div>

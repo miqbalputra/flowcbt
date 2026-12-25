@@ -1,15 +1,19 @@
 // Dashboard guru/admin (FR-2.1..2.3, M10) — ringkasan operasional harian.
 // Sumber data: GET /dashboard (exams_running, exams_scheduled, students_count,
 // last_exam_avg, quota) + GET /reports/live untuk daftar ujian berjalan.
+import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link, useNavigate } from 'react-router-dom'
 import { api } from '@/lib/api'
-import { ErrorBox, PageHeader, Panel, SkeletonRows, StatCard, EmptyState } from './ui'
+import { useLiveReportList } from '@/lib/useLiveReportList'
+import { LiveStatusBadge } from '@/components/LiveStatusBadge'
+import { ErrorBox, PageHeader, Panel, ProgressBar, SkeletonRows, StatCard, EmptyState } from './ui'
 import {
-  IconCalendar, IconChart2, IconCredit, IconExam, IconPlus, IconShield,
+  IconCalendar, IconChart2, IconCheck, IconCredit, IconExam, IconPlus, IconRight, IconShield,
   IconStudents, IconTrendDown, IconTrendUp, IconUpload, IconPlay, IconClock, IconBank,
 } from '@/components/icons'
 import { asDict, asList, fmtDate, fmtDuration, unwrap, type Ico } from './types'
+import { GUIDE_DISMISS_KEY, nextAction, setupProgress, setupSteps } from './dashboardGuide'
 
 const SHORTCUTS: { to: string; Ico: Ico; label: string; desc: string }[] = [
   { to: '/question-sets/new/edit', Ico: IconPlus, label: 'Buat Bank Soal', desc: 'Paket soal AKM baru' },
@@ -39,11 +43,35 @@ function TrendBadge({ pct }: { pct: number }) {
 export default function Dashboard() {
   const nav = useNavigate()
   const dash = useQuery({ queryKey: ['dashboard'], queryFn: async () => unwrap(await api('/dashboard')) })
-  const live = useQuery({ queryKey: ['reports', 'live'], queryFn: async () => unwrap(await api('/reports/live')), refetchInterval: 15_000 })
+  // Data ujian berjalan memakai aliran yang sama dengan halaman Laporan:
+  // otomatis saat terhubung, polling hanya sebagai cadangan.
+  const { liveStatus, ...live } = useLiveReportList()
+  const [guideDismissed, setGuideDismissed] = useState(() => {
+    try { return localStorage.getItem(GUIDE_DISMISS_KEY) === '1' } catch { return false }
+  })
 
   const d = dash.data ? asDict(dash.data) : {}
   const quota = d.quota ? asDict(d.quota) : {}
   const liveExams = live.data ? asList(live.data) : []
+  const guideData = {
+    classes_count: d.classes_count,
+    students_count: d.students_count,
+    question_sets_count: d.question_sets_count,
+    exams_running: d.exams_running,
+    exams_scheduled: d.exams_scheduled,
+    exams_draft_count: d.exams_draft_count,
+    exams_total: d.exams_total,
+    exams_published_count: d.exams_published_count,
+  }
+  const steps = setupSteps(guideData)
+  const progress = setupProgress(steps)
+  const showGuide = Boolean(dash.data) && !dash.isError && !guideDismissed && progress.done < progress.total
+  const suggestion = dash.data && !dash.isError ? nextAction(guideData) : null
+
+  function dismissGuide() {
+    try { localStorage.setItem(GUIDE_DISMISS_KEY, '1') } catch { /* preferensi tetap berlaku di tab ini */ }
+    setGuideDismissed(true)
+  }
 
   const running = Number(d.exams_running ?? d.running_exams ?? 0)
   const scheduled = Number(d.exams_scheduled ?? d.scheduled_exams ?? 0)
@@ -69,6 +97,7 @@ export default function Dashboard() {
         icon={<IconChart2 size={18} />}
         action={
           <>
+            <span className="hidden sm:inline-flex"><LiveStatusBadge status={liveStatus} /></span>
             <Link to="/students?import=1" className="btn-ghost btn-sm">
               <IconUpload size={14} /> Import siswa
             </Link>
@@ -78,6 +107,83 @@ export default function Dashboard() {
           </>
         }
       />
+
+      {/* Panduan pengguna baru: status dihitung dari data nyata, bukan disimpan terpisah. */}
+      {showGuide && (
+        <Panel
+          title="Mulai dari sini"
+          icon={<IconCheck size={15} />}
+          action={
+            <button type="button" className="btn-quiet btn-sm" onClick={dismissGuide}>
+              Tutup panduan
+            </button>
+          }
+        >
+          <div className="mb-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+            <p className="text-[13px] text-muted">
+              Empat langkah agar ujian pertama siap dibagikan ke siswa.
+            </p>
+            <div className="flex items-center gap-2 sm:w-60">
+              <ProgressBar value={progress.done} max={progress.total} tone="success" label="Kemajuan persiapan ujian" />
+              <span className="mono shrink-0 text-xs font-semibold text-muted">{progress.done}/{progress.total}</span>
+            </div>
+          </div>
+          <ol className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
+            {steps.map((step, index) => (
+              <li key={step.key}>
+                <Link
+                  to={step.to}
+                  className={`group flex h-full flex-col gap-1.5 rounded-md border p-3 transition-colors ${
+                    step.done
+                      ? 'border-success-line bg-success-soft/40 hover:border-success-line'
+                      : 'border-border bg-surface hover:border-primary hover:bg-primary-soft/30'
+                  }`}
+                >
+                  <span className="flex items-center justify-between gap-2">
+                    <span className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full border text-[11px] font-bold ${
+                      step.done ? 'border-success-line bg-success-soft text-success' : 'border-border bg-canvas text-muted'
+                    }`} aria-hidden>
+                      {step.done ? <IconCheck size={13} /> : index + 1}
+                    </span>
+                    <span className={`badge border ${step.done
+                      ? 'border-success-line bg-success-soft text-success'
+                      : 'border-primary-line bg-primary-soft text-primary'}`}>
+                      {step.done ? 'Selesai' : step.action}
+                    </span>
+                  </span>
+                  <span className="text-[13px] font-semibold leading-tight">{step.title}</span>
+                  <span className="text-[11.5px] leading-snug text-muted">{step.desc}</span>
+                </Link>
+              </li>
+            ))}
+          </ol>
+        </Panel>
+      )}
+
+      {/* Setelah panduan selesai/ditutup, tampilkan satu tindakan yang paling relevan. */}
+      {!showGuide && suggestion && (
+        <section
+          className={`flex flex-col gap-3 rounded-lg border p-3.5 sm:flex-row sm:items-center sm:justify-between ${
+            suggestion.tone === 'warn'
+              ? 'border-warn-line bg-warn-soft'
+              : 'border-primary-line bg-primary-soft'
+          }`}
+          aria-label="Saran tindakan berikutnya"
+        >
+          <div className="flex min-w-0 items-start gap-2.5">
+            <span aria-hidden className={`mt-0.5 shrink-0 ${suggestion.tone === 'warn' ? 'text-warn' : 'text-primary'}`}>
+              <IconClock size={17} />
+            </span>
+            <div className="min-w-0">
+              <h2 className="text-[13.5px] font-bold leading-tight">{suggestion.title}</h2>
+              <p className="mt-0.5 text-xs leading-snug text-muted">{suggestion.desc}</p>
+            </div>
+          </div>
+          <Link to={suggestion.to} className="btn-primary btn-sm shrink-0 self-start sm:self-auto">
+            {suggestion.cta} <IconRight size={13} />
+          </Link>
+        </section>
+      )}
 
       {/* KPI */}
       <div className="grid grid-cols-2 gap-2.5 sm:gap-3 lg:grid-cols-4">

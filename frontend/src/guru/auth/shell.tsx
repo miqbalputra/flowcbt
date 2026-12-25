@@ -1,7 +1,7 @@
 // Kerangka halaman auth staf — pola "tebar.app": panel gelap bercerita
 // dengan mock percakapan produk (kiri, desktop) + formulir terbuka tanpa
 // card (kanan). Mobile: hanya formulir + logo. Tanpa emoji.
-import type { ReactNode } from 'react'
+import { useEffect, type ReactNode } from 'react'
 import { ThemeToggle } from '@/components/ThemeToggle'
 import { LogoMark, IconChart2, IconClock, IconExam, IconInfo, IconShield } from '@/components/icons'
 
@@ -32,6 +32,7 @@ const STORY = [
 ]
 
 export function AuthShell({ title, subtitle, children }: { title: string; subtitle?: string; children: ReactNode }) {
+  useEffect(() => { document.title = `${title} — FlowCBT` }, [title])
   return (
     <div className="min-h-dvh bg-bg text-text">
       <div className="grid min-h-dvh lg:grid-cols-[1.1fr_1fr]">
@@ -51,9 +52,9 @@ export function AuthShell({ title, subtitle, children }: { title: string; subtit
                 <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-ink-muted">
                   CBT modern untuk sekolah unggulan
                 </p>
-                <h1 className="mt-3 max-w-[13ch] text-[42px] font-bold leading-[1.04] tracking-tight xl:text-[46px]">
+                <p className="mt-3 max-w-[13ch] text-[42px] font-bold leading-[1.04] tracking-tight xl:text-[46px]">
                   Ujian sekolah, rapi terkendali.
-                </h1>
+                </p>
                 <p className="mt-3 max-w-[44ch] text-[15px] leading-relaxed text-ink-muted">
                   Bank soal, jadwal, kartu ujian, dan laporan nilai — satu ruang kerja
                   yang tenang bahkan saat internet sekolah sedang sulit.
@@ -122,7 +123,7 @@ export function AuthShell({ title, subtitle, children }: { title: string; subtit
         </aside>
 
         {/* ===== formulir (terbuka, tanpa card) ===== */}
-        <section className="flex flex-col px-5 py-6 sm:px-10 lg:py-10">
+        <main id="main-content" tabIndex={-1} className="flex flex-col outline-none px-5 py-6 sm:px-10 lg:py-10">
           <div className="mx-auto flex w-full max-w-sm flex-1 flex-col justify-center">
             {/* logo ringkas — tampil di semua ukuran, jadi jangkar brand di mobile */}
             <div className="mb-6 flex items-center justify-between animate-rise">
@@ -134,7 +135,7 @@ export function AuthShell({ title, subtitle, children }: { title: string; subtit
             </div>
 
             <div className="animate-rise rise-1">
-              <h2 className="text-[26px] font-bold leading-tight tracking-tight sm:text-[28px]">{title}</h2>
+              <h1 className="text-[26px] font-bold leading-tight tracking-tight sm:text-[28px]">{title}</h1>
               {subtitle && <p className="mt-1.5 text-[14px] leading-relaxed text-muted">{subtitle}</p>}
             </div>
 
@@ -145,7 +146,7 @@ export function AuthShell({ title, subtitle, children }: { title: string; subtit
               Sesi dienkripsi · Data terisolasi per sekolah
             </p>
           </div>
-        </section>
+        </main>
       </div>
     </div>
   )

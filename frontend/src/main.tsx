@@ -1,13 +1,36 @@
-import { StrictMode } from 'react'
+import { StrictMode, useEffect } from 'react'
 import { createRoot } from 'react-dom/client'
 import { BrowserRouter } from 'react-router-dom'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import '@fontsource-variable/inter'
-import '@fontsource-variable/jetbrains-mono'
+import { QueryClient, QueryClientProvider, useQueryClient } from '@tanstack/react-query'
+import './fonts.css'
 import App from './App'
 import { ErrorBoundary } from './components/ErrorBoundary'
 import { ToastProvider } from './components/toast'
+import { PWAUpdatePrompt } from './components/PWAUpdatePrompt'
+import { registerSessionCleanup } from './lib/api'
+import { clearStaffQueryCache } from './lib/staffSession'
+import { clearStudentImportDrafts } from './lib/studentImportCleanup'
+import { useAuth } from './stores/auth'
 import './styles.css'
+
+function SessionCleanupBridge() {
+  const queryClient = useQueryClient()
+  useEffect(() => {
+    const unregister = registerSessionCleanup(async scope => {
+      if (scope === 'staff') {
+        clearStudentImportDrafts()
+        await clearStaffQueryCache(queryClient)
+        const auth = useAuth.getState()
+        if (auth.session?.kind === 'staff') auth.logout()
+        if (useAuth.getState().session?.kind === 'staff') {
+          throw new Error('Profil staf masih tersisa setelah cleanup.')
+        }
+      }
+    })
+    return () => { unregister() }
+  }, [queryClient])
+  return null
+}
 
 const qc = new QueryClient({
   defaultOptions: {
@@ -27,10 +50,12 @@ const qc = new QueryClient({
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <QueryClientProvider client={qc}>
+      <SessionCleanupBridge />
       <BrowserRouter>
         <ErrorBoundary>
           <ToastProvider>
             <App />
+            <PWAUpdatePrompt />
           </ToastProvider>
         </ErrorBoundary>
       </BrowserRouter>

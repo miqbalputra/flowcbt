@@ -2,6 +2,7 @@ package students
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 
 	"flowcbt/backend/internal/auth"
 	"flowcbt/backend/internal/ctxinfo"
+	"flowcbt/backend/internal/httpmw"
 	"flowcbt/backend/internal/httpx"
 
 	"github.com/go-chi/chi/v5"
@@ -18,6 +20,228 @@ import (
 )
 
 // ---------- Siswa (FR-3.2, FR-3.3b, FR-3.5, FR-3.7) ----------
+
+// classAccess adalah batas kelas efektif untuk claims saat ini. Owner tidak
+// dibatasi; teacher dengan array kosong mengikuti perilaku legacy (tanpa batas).
+type classAccess struct {
+	restricted bool
+	allowed    map[string]struct{}
+	ids        []string
+}
+
+func (a classAccess) idList() []string { return a.ids }
+
+func (a classAccess) allows(classID string) bool {
+	if !a.restricted {
+		return true
+	}
+	if classID == "" {
+		return false
+	}
+	_, ok := a.allowed[classID]
+	return ok
+}
+
+func (a classAccess) require(classID string) error {
+	if a.allows(classID) {
+		return nil
+	}
+	return httpx.NewErr(403, "CLASS_RESTRICTED", "Siswa/kelas di luar batasan akun guru")
+}
+
+func classAccessFromUser(role string, raw []byte) (classAccess, error) {
+	if role == "owner" {
+		return classAccess{}, nil
+	}
+	if role != "teacher" {
+		return classAccess{}, httpx.ErrForbidden
+	}
+	ids := []string{}
+	if len(raw) > 0 && string(raw) != "null" {
+		if err := json.Unmarshal(raw, &ids); err != nil {
+			return classAccess{}, fmt.Errorf("class_restriction guru tidak valid: %w", err)
+		}
+	}
+	if len(ids) == 0 {
+		return classAccess{}, nil
+	}
+	access := classAccess{restricted: true, allowed: make(map[string]struct{}, len(ids)), ids: make([]string, 0, len(ids))}
+	seen := map[string]struct{}{}
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if !isUUID(id) {
+			continue // legacy invalid ID tidak boleh memperluas akses
+		}
+		if _, duplicate := seen[id]; duplicate {
+			continue
+		}
+		seen[id] = struct{}{}
+		access.allowed[id] = struct{}{}
+		access.ids = append(access.ids, id)
+	}
+	if len(access.ids) == 0 {
+		// Semua ID legacy invalid: fail closed, bukan berarti unrestricted.
+		access.ids = []string{""}
+	}
+	return access, nil
+}
+
+func (m *Module) classAccess(ctx context.Context, tenantID string) (classAccess, error) {
+	claims := ctxinfo.Claims(ctx)
+	if claims == nil {
+		return classAccess{}, httpx.ErrUnauthorized
+	}
+	if claims.Role == "owner" {
+		return classAccess{}, nil
+	}
+	if claims.Role != "teacher" {
+		return classAccess{}, httpx.ErrForbidden
+	}
+	var raw []byte
+	err := m.a.DB.Admin.QueryRow(ctx, `SELECT class_restriction FROM users
+		WHERE id=$1 AND tenant_id=$2 AND role='teacher' AND status='active'`, claims.UserID, tenantID).Scan(&raw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return classAccess{}, httpx.ErrForbidden
+	}
+	if err != nil {
+		return classAccess{}, err
+	}
+	return classAccessFromUser(claims.Role, raw)
+}
+
+func (m *Module) requireWritable(ctx context.Context, tenantID string) error {
+	quota, err := m.billing.Quota(ctx, tenantID)
+	if err != nil {
+		return err
+	}
+	if quota.ReadOnly {
+		return httpx.NewErr(403, "READ_ONLY", "Sekolah sedang dalam mode baca-saja")
+	}
+	return nil
+}
+
+// studentWriteAuthorizationTx adalah subset pgx.Tx yang dibutuhkan guard final.
+// Seluruh query harus memakai transaksi App/RLS milik caller, bukan pool Admin.
+type studentWriteAuthorizationTx interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+type studentWriteAuthorization struct {
+	tenantStatus    string
+	actorRole       string
+	access          classAccess
+	maxStudents     int
+	currentStudents int
+}
+
+// lockStudentWriteAuthorization menserialisasi operasi tulis siswa per tenant.
+// Lock order wajib tenant FOR UPDATE -> actor/user FOR UPDATE -> plan/count;
+// caller kemudian mengunci target student sebelum refresh token bila ada.
+// Jangan memakai helper ini pada guest/login hotspot. Plan dibaca dengan SQL yang
+// setara billing.Quota karena Quota memakai pool Admin di luar transaksi ini;
+// memakainya di sini akan mengembalikan snapshot yang tidak dilindungi lock.
+func lockStudentWriteAuthorization(
+	ctx context.Context,
+	tx studentWriteAuthorizationTx,
+	tenantID, actorID string,
+) (studentWriteAuthorization, error) {
+	var out studentWriteAuthorization
+	if tx == nil || strings.TrimSpace(tenantID) == "" {
+		return out, httpx.NewErr(http.StatusForbidden, "TENANT_NOT_FOUND", "Tenant penulisan siswa tidak ditemukan")
+	}
+	if strings.TrimSpace(actorID) == "" {
+		return out, httpx.NewErr(http.StatusForbidden, "ACCOUNT_INACTIVE", "Akun staf penulisan siswa tidak ditemukan")
+	}
+	// Claims adalah root identitas untuk helper ini, termasuk saat dipakai
+	// reset password. Tolak identitas yang tidak terikat sebelum mengambil lock;
+	// role tetap diverifikasi terhadap row DB setelah actor lock di bawah.
+	claims := ctxinfo.Claims(ctx)
+	if claims == nil {
+		return out, httpx.ErrUnauthorized
+	}
+	if claims.UserID != actorID {
+		return out, httpx.ErrForbidden
+	}
+	if claims.TenantID != tenantID {
+		return out, httpx.NewErr(http.StatusForbidden, "TENANT_MISMATCH", "Tenant klaim tidak sesuai tenant penulisan")
+	}
+
+	// Statement terpisah disengaja: plan/count baru dibaca SETELAH wait pada
+	// FOR UPDATE selesai, sehingga tidak memakai snapshot sebelum lock.
+	err := tx.QueryRow(ctx, `SELECT status FROM tenants WHERE id=$1 FOR UPDATE`, tenantID).Scan(&out.tenantStatus)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return out, httpx.NewErr(http.StatusForbidden, "TENANT_NOT_FOUND", "Tenant penulisan siswa tidak ditemukan")
+	}
+	if err != nil {
+		return out, err
+	}
+	switch out.tenantStatus {
+	case "active":
+	case "read_only":
+		return out, httpx.NewErr(http.StatusForbidden, "READ_ONLY", "Sekolah sedang dalam mode baca-saja")
+	case "suspended":
+		return out, httpx.NewErr(http.StatusForbidden, "TENANT_SUSPENDED", "Tenant ditangguhkan; penulisan siswa ditolak")
+	default:
+		return out, httpx.NewErr(http.StatusForbidden, "TENANT_STATUS_INVALID", "Status tenant tidak valid")
+	}
+
+	var actorStatus, currentTenantID string
+	var rawRestriction []byte
+	err = tx.QueryRow(ctx, `
+		SELECT role, status, class_restriction, COALESCE(tenant_id::text,'')
+		FROM users WHERE id=$1 FOR UPDATE`, actorID).Scan(
+		&out.actorRole, &actorStatus, &rawRestriction, &currentTenantID,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return out, httpx.NewErr(http.StatusForbidden, "ACCOUNT_INACTIVE", "Akun staf tidak lagi tersedia untuk tenant ini")
+	}
+	if err != nil {
+		return out, err
+	}
+	if currentTenantID != tenantID {
+		return out, httpx.NewErr(http.StatusForbidden, "TENANT_MISMATCH", "Tenant akun staf tidak sesuai")
+	}
+	switch actorStatus {
+	case "active":
+	case "suspended":
+		return out, httpx.NewErr(http.StatusForbidden, "ACCOUNT_SUSPENDED", "Akun ditangguhkan")
+	case "pending_verification":
+		return out, httpx.NewErr(http.StatusForbidden, "ACCOUNT_PENDING", "Akun belum aktif")
+	default:
+		return out, httpx.NewErr(http.StatusForbidden, "ACCOUNT_STATUS_INVALID", "Status akun tidak valid")
+	}
+	if (out.actorRole != "owner" && out.actorRole != "teacher") || claims.Role != out.actorRole {
+		return out, httpx.NewErr(http.StatusForbidden, "ROLE_CHANGED", "Role akun berubah; silakan login kembali")
+	}
+	out.access, err = classAccessFromUser(out.actorRole, rawRestriction)
+	if err != nil {
+		return out, err
+	}
+
+	var monthlyActive bool
+	err = tx.QueryRow(ctx, `
+		SELECT
+			COALESCE((SELECT MAX(p.max_students)
+				FROM subscriptions s JOIN plans p ON p.id=s.plan_id
+				WHERE s.tenant_id=$1 AND s.status='active'
+				  AND (s.ends_at IS NULL OR s.ends_at>now())), 10),
+			EXISTS(SELECT 1 FROM subscriptions s
+				WHERE s.tenant_id=$1 AND s.kind='monthly' AND s.status='active'
+				  AND (s.ends_at IS NULL OR s.ends_at>now()))`, tenantID).Scan(&out.maxStudents, &monthlyActive)
+	if err != nil {
+		return out, err
+	}
+	if monthlyActive && out.maxStudents == 0 {
+		out.maxStudents = 100
+	}
+	err = tx.QueryRow(ctx, `
+		SELECT COUNT(1) FROM students
+		WHERE tenant_id=$1 AND status='active' AND is_guest=false AND merged_into_id IS NULL`, tenantID).Scan(&out.currentStudents)
+	if err != nil {
+		return out, err
+	}
+	return out, nil
+}
 
 type studentRow struct {
 	ID          string `json:"id"`
@@ -66,8 +290,13 @@ func (m *Module) getStudent(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, httpx.ErrNotFound)
 		return
 	}
+	access, err := m.classAccess(ctx, tenantID)
+	if err != nil {
+		httpx.Error(w, err)
+		return
+	}
 	var s *studentDetail
-	err := m.a.DB.WithTenant(ctx, tenantID, func(tx pgx.Tx) error {
+	err = m.a.DB.WithTenant(ctx, tenantID, func(tx pgx.Tx) error {
 		var err error
 		// studentDetailByID memakai WHERE — jangan menambahkan `AND s.id=$1`
 		// pada studentDetailSelect karena klausa itu akan menempel ke ON milik
@@ -76,7 +305,10 @@ func (m *Module) getStudent(w http.ResponseWriter, r *http.Request) {
 		if err == pgx.ErrNoRows {
 			return httpx.ErrNotFound
 		}
-		return err
+		if err != nil {
+			return err
+		}
+		return access.require(s.ClassID)
 	})
 	if err != nil {
 		httpx.Error(w, err)
@@ -106,6 +338,15 @@ func (m *Module) listStudents(w http.ResponseWriter, r *http.Request) {
 	}
 	search := strings.TrimSpace(q.Get("q"))
 	guestParam := strings.TrimSpace(q.Get("guest"))
+	access, err := m.classAccess(ctx, tenantID)
+	if err != nil {
+		httpx.Error(w, err)
+		return
+	}
+	if classID != "" && !access.allows(classID) {
+		httpx.Error(w, httpx.NewErr(403, "CLASS_RESTRICTED", "Kelas di luar batasan akun guru"))
+		return
+	}
 
 	limit := parseIntDefault(q.Get("limit"), 30, 1, 200)
 	cursor := parseIntDefault(q.Get("cursor"), 0, 0, 1_000_000_000)
@@ -132,11 +373,15 @@ func (m *Module) listStudents(w http.ResponseWriter, r *http.Request) {
 		n := len(args)
 		where += fmt.Sprintf(" AND (s.name ILIKE $%d OR s.nis ILIKE $%d OR s.student_code ILIKE $%d OR s.username ILIKE $%d)", n, n, n, n)
 	}
+	if access.restricted {
+		args = append(args, access.idList())
+		where += " AND s.class_id::text = ANY($" + itoa(len(args)) + "::text[])"
+	}
 	args = append(args, limit, cursor)
 	where += " ORDER BY s.name, s.id LIMIT $" + itoa(len(args)-1) + " OFFSET $" + itoa(len(args))
 
 	items := []*studentRow{}
-	err := m.a.DB.WithTenant(ctx, tenantID, func(tx pgx.Tx) error {
+	err = m.a.DB.WithTenant(ctx, tenantID, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, studentSelect+where, args...)
 		if err != nil {
 			return err
@@ -209,16 +454,35 @@ func (m *Module) createStudent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var (
-		created *studentDetail
-		tempPwd string
-		classID = req.ClassID
-	)
+	classID := req.ClassID
+	access, err := m.classAccess(ctx, tenantID)
+	if err != nil {
+		httpx.Error(w, err)
+		return
+	}
+	if err := access.require(classID); err != nil {
+		httpx.Error(w, err)
+		return
+	}
+	// Password hash dihitung sebelum transaksi; retry unique hanya mengulang
+	// kode/username dan memakai credential yang sama.
+	tempPwd, err := randomPassword()
+	if err != nil {
+		httpx.Error(w, err)
+		return
+	}
+	passwordHash, err := auth.HashPasswordContext(ctx, tempPwd)
+	if err != nil {
+		httpx.Error(w, err)
+		return
+	}
+	var created *studentDetail
 	// Coba beberapa kali: kode siswa & username dijaga idx unik (kode unik global).
 	for attempt := 0; attempt < 5; attempt++ {
 		created, tempPwd, err = m.insertStudentTx(ctx, tenantID, actorID, &insertStudentArgs{
 			name: name, gender: gender, classID: classID, nis: nis, email: email, phone: phone,
 			phoneSelf: phoneSelf, birthPlace: birthPlace, birthDate: birthDate,
+			tempPassword: tempPwd, passwordHash: passwordHash,
 		})
 		if err == nil {
 			break
@@ -238,15 +502,41 @@ func (m *Module) createStudent(w http.ResponseWriter, r *http.Request) {
 type insertStudentArgs struct {
 	name, gender, classID, nis, email, phone string
 	phoneSelf, birthPlace, birthDate         string
+	tempPassword, passwordHash               string
 }
 
 // insertStudentTx: insert siswa + baris awal student_class_history (dalam satu trx tenant).
 func (m *Module) insertStudentTx(ctx context.Context, tenantID, actorID string, a *insertStudentArgs) (*studentDetail, string, error) {
-	var (
-		out     *studentDetail
-		tempPwd string
-	)
+	// Wrapper lama tetap aman: credential dilengkapi sebelum WithTenant dimulai.
+	if a.tempPassword == "" || a.passwordHash == "" {
+		tempPassword, err := randomPassword()
+		if err != nil {
+			return nil, "", err
+		}
+		passwordHash, err := auth.HashPasswordContext(ctx, tempPassword)
+		if err != nil {
+			return nil, "", err
+		}
+		clone := *a
+		clone.tempPassword = tempPassword
+		clone.passwordHash = passwordHash
+		a = &clone
+	}
+	var out *studentDetail
+	tempPwd := a.tempPassword
 	err := m.a.DB.WithTenant(ctx, tenantID, func(tx pgx.Tx) error {
+		// Guard final berjalan pada SETIAP attempt/retry transaksi. Snapshot kuota
+		// dan classAccess sebelum Argon2 hanya fail-fast, bukan otorisasi insert.
+		authorization, err := lockStudentWriteAuthorization(ctx, tx, tenantID, actorID)
+		if err != nil {
+			return err
+		}
+		if authorization.currentStudents >= authorization.maxStudents {
+			return quotaExceededErr(authorization.maxStudents-authorization.currentStudents, 1)
+		}
+		if err := authorization.access.require(a.classID); err != nil {
+			return err
+		}
 		// Kelas harus milik tenant ini.
 		if a.classID != "" {
 			var ok bool
@@ -265,14 +555,6 @@ func (m *Module) insertStudentTx(ctx context.Context, tenantID, actorID string, 
 		if err != nil {
 			return err
 		}
-		tempPwd, err = randomPassword()
-		if err != nil {
-			return err
-		}
-		hash, err := auth.HashPassword(tempPwd)
-		if err != nil {
-			return err
-		}
 		out = &studentDetail{}
 		err = tx.QueryRow(ctx, `
 			INSERT INTO students(tenant_id, student_code, nis, name, gender, class_id, username, password_hash,
@@ -280,7 +562,7 @@ func (m *Module) insertStudentTx(ctx context.Context, tenantID, actorID string, 
 			VALUES ($1,$2,NULLIF($3,''),$4,$5,NULLIF($6,'')::uuid,$7,$8,NULLIF($9,''),NULLIF($10,''),
 			  NULLIF($11,''),$12,NULLIF($13,'')::date)
 			RETURNING `+studentDetailColumns,
-			tenantID, code, a.nis, a.name, a.gender, a.classID, username, hash, a.email, a.phone,
+			tenantID, code, a.nis, a.name, a.gender, a.classID, username, a.passwordHash, a.email, a.phone,
 			a.phoneSelf, a.birthPlace, a.birthDate).
 			Scan(&out.ID, &out.StudentCode, &out.NIS, &out.Name, &out.Gender,
 				&out.ClassID, &out.ClassName, &out.Username, &out.Status, &out.IsGuest,
@@ -354,13 +636,25 @@ func (m *Module) updateStudent(w http.ResponseWriter, r *http.Request) {
 		hasClass = true
 	}
 
+	if err := m.requireWritable(ctx, tenantID); err != nil {
+		httpx.Error(w, err)
+		return
+	}
+	access, err := m.classAccess(ctx, tenantID)
+	if err != nil {
+		httpx.Error(w, err)
+		return
+	}
 	updated := &studentDetail{}
-	err := m.a.DB.WithTenant(ctx, tenantID, func(tx pgx.Tx) error {
+	err = m.a.DB.WithTenant(ctx, tenantID, func(tx pgx.Tx) error {
 		cur, err := scanStudentDetail(tx.QueryRow(ctx, studentDetailByID, id))
+		if errors.Is(err, pgx.ErrNoRows) {
+			return httpx.ErrNotFound
+		}
 		if err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return httpx.ErrNotFound
-			}
+			return err
+		}
+		if err := access.require(cur.ClassID); err != nil {
 			return err
 		}
 		name, gender := cur.Name, cur.Gender
@@ -394,6 +688,9 @@ func (m *Module) updateStudent(w http.ResponseWriter, r *http.Request) {
 		if hasClass {
 			// Kelas berubah? -> validasi + tulis riwayat (tutup lama, buka baru).
 			if newClassID != cur.ClassID {
+				if err := access.require(newClassID); err != nil {
+					return err
+				}
 				if newClassID != "" {
 					var ok bool
 					if err := tx.QueryRow(ctx, `SELECT true FROM classes WHERE id=$1`, newClassID).Scan(&ok); err != nil {
@@ -450,17 +747,29 @@ func (m *Module) deleteStudent(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, httpx.ErrNotFound)
 		return
 	}
-	err := m.a.DB.WithTenant(ctx, tenantID, func(tx pgx.Tx) error {
-		var exists bool
-		if err := tx.QueryRow(ctx, `SELECT true FROM students WHERE id=$1 AND status='active'`, id).Scan(&exists); err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				// Sudah nonaktif dianggap sukses (idempoten); belum pernah ada -> 404.
-				var any bool
-				if err := tx.QueryRow(ctx, `SELECT true FROM students WHERE id=$1`, id).Scan(&any); err != nil {
-					return httpx.ErrNotFound
-				}
-				return nil
+	if err := m.requireWritable(ctx, tenantID); err != nil {
+		httpx.Error(w, err)
+		return
+	}
+	access, err := m.classAccess(ctx, tenantID)
+	if err != nil {
+		httpx.Error(w, err)
+		return
+	}
+	err = m.a.DB.WithTenant(ctx, tenantID, func(tx pgx.Tx) error {
+		var classID string
+		err := tx.QueryRow(ctx, `SELECT COALESCE(class_id::text,'') FROM students WHERE id=$1 AND status='active'`, id).Scan(&classID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			// Idempoten hanya untuk objek yang memang boleh diakses guru.
+			if err := tx.QueryRow(ctx, `SELECT COALESCE(class_id::text,'') FROM students WHERE id=$1`, id).Scan(&classID); err != nil {
+				return httpx.ErrNotFound
 			}
+			return access.require(classID)
+		}
+		if err != nil {
+			return err
+		}
+		if err := access.require(classID); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE students SET status='inactive' WHERE id=$1`, id); err != nil {
@@ -485,19 +794,48 @@ func (m *Module) resetStudentPassword(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, httpx.ErrNotFound)
 		return
 	}
+	if err := m.requireWritable(ctx, tenantID); err != nil {
+		httpx.Error(w, err)
+		return
+	}
+	// Pemeriksaan awal hanya fail-fast sebelum Argon2. Otorisasi final dibaca
+	// ulang di bawah lock setelah hashing karena role/tenant/class dapat berubah.
+	if _, err := m.classAccess(ctx, tenantID); err != nil {
+		httpx.Error(w, err)
+		return
+	}
 	tempPwd, err := randomPassword()
 	if err != nil {
 		httpx.Error(w, err)
 		return
 	}
-	hash, err := auth.HashPassword(tempPwd)
+	hash, err := auth.HashPasswordContext(ctx, tempPwd)
 	if err != nil {
 		httpx.Error(w, err)
 		return
 	}
 	var username string
 	err = m.a.DB.WithTenant(ctx, tenantID, func(tx pgx.Tx) error {
-		err := tx.QueryRow(ctx, `
+		authorization, err := lockStudentWriteAuthorization(ctx, tx, tenantID, actorID)
+		if err != nil {
+			return err
+		}
+		var classID string
+		// Lock order konsisten dengan login/issuance: tenant→actor→student→refresh.
+		// Hash dan seluruh family refresh berubah atomik; login lama yang menunggu
+		// lock ini akan membaca hash baru dan gagal sebelum INSERT session.
+		if err := tx.QueryRow(ctx, `SELECT COALESCE(class_id::text,'') FROM students
+			WHERE id=$1 AND is_guest=false AND merged_into_id IS NULL
+			FOR UPDATE`, id).Scan(&classID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return httpx.ErrNotFound
+			}
+			return err
+		}
+		if err := authorization.access.require(classID); err != nil {
+			return err
+		}
+		err = tx.QueryRow(ctx, `
 			UPDATE students SET password_hash=$2
 			WHERE id=$1 AND is_guest=false AND merged_into_id IS NULL
 			RETURNING COALESCE(username,'')`, id, hash).Scan(&username)
@@ -507,12 +845,18 @@ func (m *Module) resetStudentPassword(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
+		if err := revokeStudentRefreshTokens(ctx, tx, id, tenantID); err != nil {
+			return err
+		}
 		return auditTx(ctx, tx, tenantID, actorID, "student.reset_password", "student", id, nil)
 	})
 	if err != nil {
 		httpx.Error(w, err)
 		return
 	}
+	// Cache lokal hanya boleh diinvalidasi setelah hash+revokasi COMMIT. Instance
+	// lain tetap mempunyai batas TTL status cache yang didokumentasikan.
+	httpmw.InvalidateCurrentStatus(ctx, id, "student")
 	httpx.OK(w, map[string]any{"data": map[string]any{"id": id, "username": username, "temp_password": tempPwd}})
 }
 
@@ -619,14 +963,21 @@ func scanStudentDetail(row pgx.Row) (*studentDetail, error) {
 }
 
 func (m *Module) studentWithClass(ctx context.Context, tenantID, id string) (*studentDetail, error) {
+	access, err := m.classAccess(ctx, tenantID)
+	if err != nil {
+		return nil, err
+	}
 	var s *studentDetail
-	err := m.a.DB.WithTenant(ctx, tenantID, func(tx pgx.Tx) error {
+	err = m.a.DB.WithTenant(ctx, tenantID, func(tx pgx.Tx) error {
 		var err error
 		s, err = scanStudentDetail(tx.QueryRow(ctx, studentDetailByID, id))
 		if errors.Is(err, pgx.ErrNoRows) {
 			return httpx.ErrNotFound
 		}
-		return err
+		if err != nil {
+			return err
+		}
+		return access.require(s.ClassID)
 	})
 	return s, err
 }

@@ -2,9 +2,11 @@
 Description=Watchdog FlowCBT tiap 5 menit
 
 [Timer]
+Unit=flowcbt-watchdog.service
 OnBootSec=2min
 OnUnitActiveSec=5min
 Persistent=true
+AccuracySec=1s
 
 [Install]
 WantedBy=timers.target

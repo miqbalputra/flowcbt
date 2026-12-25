@@ -1,9 +1,14 @@
 // Kerangka Area Siswa — "Portal Ujian" gaya lembaga ujian nasional.
 // Kepala institusional gelap + garis aksen biru, konten terpusat, footer resmi.
 // Menyediakan TextField ber-ikon, Panel, MetaRow, EmptyState — tanpa emoji.
-import type { InputHTMLAttributes, ReactNode } from 'react'
-import { LogoMark, IconEmpty } from '@/components/icons'
+import { useEffect, useState, type InputHTMLAttributes, type ReactNode } from 'react'
+import { Navigate, useNavigate } from 'react-router-dom'
+import { LogoMark, IconEmpty, IconLogout } from '@/components/icons'
 import { ThemeToggle } from '@/components/ThemeToggle'
+import { logoutErrorDetail, logoutErrorMessage, type LogoutResult } from '@/lib/logout'
+import { COPY } from '@/lib/messageCatalog'
+import { studentLogoutWithResult } from '../lib/student-api'
+import { getStudentTabBinding, isStudentTabBindingCurrent } from '../lib/session'
 import { ConnStatus } from './ConnStatus'
 
 export function SiswaLayout({
@@ -23,6 +28,48 @@ export function SiswaLayout({
   footerNote?: string
 }) {
   const max = width === 'xl' ? 'max-w-6xl' : width === 'lg' ? 'max-w-5xl' : 'max-w-3xl'
+  const nav = useNavigate()
+  const tabBinding = getStudentTabBinding()
+  const bindingStale = !isStudentTabBindingCurrent(tabBinding)
+  const [loggingOut, setLoggingOut] = useState(false)
+  const [logoutRecovery, setLogoutRecovery] = useState<LogoutResult | null>(null)
+  const [, setStorageVersion] = useState(0)
+  useEffect(() => {
+    const onStorage = () => setStorageVersion(version => version + 1)
+    window.addEventListener('storage', onStorage)
+    return () => window.removeEventListener('storage', onStorage)
+  }, [])
+  const cleanupError = logoutRecovery?.cleanupError
+  const dataMayRemain = Boolean(logoutRecovery?.dataMayRemain || cleanupError)
+  const acknowledgmentRequired = Boolean(
+    logoutRecovery?.applied && !logoutRecovery.confirmed && !logoutRecovery.cleanupError,
+  )
+  // Generation sengaja berubah setelah wipe berhasil. Jangan jadikan perubahan
+  // tersebut redirect otomatis sebelum pengguna mengakui status server ambiguous.
+  const logoutTransitionPending = loggingOut || dataMayRemain || acknowledgmentRequired
+  const stale = bindingStale && !logoutTransitionPending
+  async function logout(forceLocal = false) {
+    if (loggingOut) return
+    const expected = getStudentTabBinding()
+    if (!isStudentTabBindingCurrent(expected)) {
+      setLogoutRecovery({ status: 'stale', confirmed: false, applied: false, retryRequired: false })
+      return
+    }
+    setLoggingOut(true)
+    setLogoutRecovery(null)
+    try {
+      const result = await studentLogoutWithResult({ forceLocal, expectedBinding: expected })
+      if (result.applied && result.confirmed) {
+        nav('/s/login', { replace: true })
+        return
+      }
+      // applied + unconfirmed tetap ditahan untuk acknowledgment M3.
+      setLogoutRecovery(result)
+    } finally {
+      setLoggingOut(false)
+    }
+  }
+  if (stale) return <Navigate to="/s/login" replace state={{ stale: true }} />
   return (
     <div className="flex min-h-dvh flex-col bg-bg text-text">
       <header className="appbar sticky top-0 z-40">
@@ -42,6 +89,16 @@ export function SiswaLayout({
           <div className="flex shrink-0 items-center gap-1.5">
             <span className="hidden sm:block"><ConnStatus /></span>
             <ThemeToggle tone="inverse" />
+            <button
+              type="button"
+              onClick={() => void logout()}
+              disabled={loggingOut}
+              className="inline-flex h-11 w-11 items-center justify-center rounded-md text-ink-muted hover:bg-white/10 hover:text-white disabled:opacity-50"
+              aria-label={loggingOut ? 'Sedang keluar' : 'Keluar dari akun siswa'}
+              title="Keluar dan bersihkan sesi di perangkat ini"
+            >
+              <IconLogout size={17} />
+            </button>
           </div>
         </div>
       </header>
@@ -57,6 +114,87 @@ export function SiswaLayout({
           </span>
         </div>
       </footer>
+      {logoutRecovery && !(logoutRecovery.applied && logoutRecovery.confirmed) && (
+        <section
+          className="fixed inset-x-4 bottom-4 z-[60] mx-auto max-w-md rounded-lg border border-warn-line bg-surface p-4 shadow-lg"
+          role="alert"
+          aria-label={acknowledgmentRequired
+            ? 'Keluar dari akun belum selesai'
+            : dataMayRemain ? 'Pembersihan data di perangkat belum selesai' : 'Keluar dari akun belum selesai'}
+        >
+          <p className="text-sm text-text">
+            {acknowledgmentRequired
+              ? COPY.logout.serverUnconfirmed
+              : dataMayRemain
+                ? cleanupError
+                  ? logoutErrorMessage(cleanupError)
+                  : COPY.logout.localCleanupFailed
+                : logoutRecovery.status === 'stale'
+                  ? logoutRecovery.confirmed
+                    ? 'Akun lama sudah keluar dari server, tetapi tab ini kini memakai akun yang lebih baru. Data di perangkat tidak dihapus agar login baru tetap aman.'
+                    : COPY.logout.newTabSession
+                  : logoutRecovery.error
+                    ? logoutErrorMessage(logoutRecovery.error)
+                    : COPY.logout.localNotConfirmed}
+          </p>
+          <div className="mt-3 flex flex-wrap justify-end gap-2">
+            {acknowledgmentRequired ? (
+              <button
+                type="button"
+                className="btn-danger h-auto min-h-11 whitespace-normal px-3 py-2 text-left"
+                onClick={() => nav('/s/login', { replace: true })}
+              >
+                {COPY.logout.acknowledge}
+              </button>
+            ) : (
+              <>
+                {!dataMayRemain && (
+                  <button type="button" className="btn-quiet min-h-11" disabled={loggingOut} onClick={() => setLogoutRecovery(null)}>
+                    {COPY.logout.cancel}
+                  </button>
+                )}
+                {dataMayRemain ? (
+                  <>
+                    {bindingStale ? (
+                      <button type="button" className="btn-quiet min-h-11" onClick={() => window.location.reload()}>
+                        {COPY.logout.reload}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn-danger min-h-11"
+                        disabled={loggingOut}
+                        onClick={() => void logout(true)}
+                      >
+                        {COPY.logout.retryCleanup}
+                      </button>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    {logoutRecovery.retryRequired && (
+                      <button type="button" className="btn-primary min-h-11" disabled={loggingOut} onClick={() => void logout(false)}>
+                        {COPY.logout.retryLogout}
+                      </button>
+                    )}
+                    {logoutRecovery.status === 'unconfirmed' && (
+                      <button type="button" className="btn-danger min-h-11" disabled={loggingOut} onClick={() => void logout(true)}>
+                        {COPY.logout.logoutLocal}
+                      </button>
+                    )}
+                  </>
+                )}
+              </>
+            )}
+          </div>
+          {logoutErrorDetail(cleanupError ?? logoutRecovery.error) && (
+            <details className="mt-2 text-xs text-muted">
+              <summary className="cursor-pointer select-none">{COPY.common.technicalSummary}</summary>
+              <p className="mono mt-1 break-words">{logoutErrorDetail(cleanupError ?? logoutRecovery.error)}</p>
+            </details>
+          )}
+        </section>
+      )}
     </div>
   )
 }

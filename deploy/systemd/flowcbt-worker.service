@@ -5,13 +5,39 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+User=flowcbt
+Group=flowcbt
 EnvironmentFile=/opt/flowcbt/flowcbt.env
-ExecStart=/opt/flowcbt/bin/flowcbt-worker
+Environment=UPLOAD_DIR=/opt/flowcbt/data/uploads
 WorkingDirectory=/opt/flowcbt
-Restart=always
+ExecStart=/opt/flowcbt/bin/flowcbt-worker
+Restart=on-failure
 RestartSec=5
-User=root
+TimeoutStartSec=120
+# Tahap aktif dibatasi WORKER_STAGE_TIMEOUT=45s dan outcome DB 10s;
+# TimeoutStopSec memberi margin 5s untuk graceful drain tahap tersebut.
+TimeoutStopSec=60s
+UMask=0077
+LimitNOFILE=1024
+MemoryMax=256M
+CPUQuota=50%
+TasksMax=64
 NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+AmbientCapabilities=
+LockPersonality=true
+ReadWritePaths=/opt/flowcbt/data
 
 [Install]
 WantedBy=multi-user.target

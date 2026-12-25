@@ -44,6 +44,19 @@ export interface AttemptPackage {
   [k: string]: unknown
 }
 
+export type SubmitTransport = 'answers:sync' | 'direct'
+
+/** Exact replay envelope retained before a queue row can be ACKed/retired. */
+export interface StoredSubmitEnvelope {
+  client_event_id: string
+  attempt_id: string
+  type: 'submit'
+  payload: Record<string, unknown>
+  client_ts: number
+  seq: number
+  transport: SubmitTransport
+}
+
 /** Satu attempt (persis struktur store "attempts" di IndexedDB). */
 export interface AttemptRecord {
   attempt_id: string
@@ -55,10 +68,28 @@ export interface AttemptRecord {
   deadline_at: number
   server_offset: number
   started_at: number
-  status: 'in_progress' | 'submitted' | 'expired'
+  status: 'in_progress' | 'pending_sync' | 'submitted' | 'graded' | 'expired' | 'disqualified'
   profile?: StudentProfile
   flags?: Record<string, boolean>
   answers?: Record<string, unknown>
+  /** Local partition owner, populated for newly written records when known. */
+  account_id?: string
+  /** Durable submit identity/state. Queue absence is never proof of no submit. */
+  submit_event_id?: string
+  submit_phase?: 'pending' | 'send_attempted' | 'acked' | 'reconciled' | 'rejected'
+  submit_result?: Record<string, unknown>
+  submit_version?: number
+  submit_updated_at?: number
+  submit_reject_reason?: string
+  submit_reconciled_at?: number
+  /** Immutable final elapsed value captured before the first send/retry. */
+  submit_client_elapsed_ms?: number
+  submit_transport?: SubmitTransport
+  submit_envelope?: StoredSubmitEnvelope
+  /** Durable non-submit reconciliation outcome for Done/cross-tab reload. */
+  submit_partial?: boolean
+  submit_rejected_count?: number
+  submit_queue_reconciled_at?: number
 }
 
 /** Satu baris store "answers" (jawaban terkini per soal). */
@@ -66,6 +97,8 @@ export interface AnswerRecord {
   attempt_id: string
   question_id: string
   answer: unknown
+  /** Distinguishes an intentional null/cleared answer from a flag-only row. */
+  answer_present?: boolean
   flag: boolean
   seq: number
   dirty: boolean
@@ -81,6 +114,18 @@ export interface QueueEvent {
   payload: Record<string, unknown>
   client_ts: number
   seq: number
+  dead_letter?: boolean
+  reject_reason?: string
+  rejected_at?: number
+  send_attempted?: boolean
+  /** Writer/claim identity prevents cross-tab ID reuse and stale ACK deletion. */
+  writer_id?: string
+  claim_id?: string
+  claim_expires_at?: number
+  /** Resolved rejections remain auditable but no longer block final UI. */
+  resolved_at?: number
+  resolution?: string
+  dirty?: boolean
 }
 
 /** Baris antrean event sinkron (store "queue") = QueueEvent. */
@@ -144,6 +189,7 @@ export function fmtDateTime(iso?: string): string {
   try {
     return new Date(iso).toLocaleString('id-ID', {
       day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit',
+      hourCycle: 'h23', timeZone: 'Asia/Jakarta',
     })
   } catch {
     return iso

@@ -4,35 +4,45 @@ package main
 //  1. Retensi (PRD 3.2, AC-11): tenant dengan akses berakhir → mode
 //     baca-saja 7 hari, kemudian penandaan penghapusan permanen.
 //  2. Email jobs: proses jobs kind='email' (pending) — kirim SMTP nyata
-//     bila SMTP_HOST diset (net/smtp sederhana), selain itu log-only.
+//     bila SMTP_HOST diset (net/smtp sederhana); log-only hanya untuk development.
+//     Production tanpa SMTP_HOST gagal start/job agar tidak menandai email done palsu.
 //     Model retry nyata: gagal → attempts++ dan run_at mundur eksponensial
 //     (2^attempts menit); attempts >= 5 → failed. Sukses → done.
 //  3. Snapshot proctor kedaluwarsa dibersihkan dari DB.
+//  4. Ciphertext/tombstone idempotensi import siswa dibersihkan sesuai retensi.
 //
 // Keandalan: setiap tahap DAN setiap job email dibungkus recover — panic
 // satu job dicatat (dengan stack, log server) dan tidak mematikan loop.
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/smtp"
 	"os"
 	"os/signal"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
+	"flowcbt/backend/cmd/internal/runtimeconfig"
 	"flowcbt/backend/internal/app"
+	"flowcbt/backend/internal/auth"
 	"flowcbt/backend/internal/config"
 	"flowcbt/backend/internal/db"
+	"flowcbt/backend/internal/students"
 )
 
-const maxEmailAttempts = 5
+const (
+	maxEmailAttempts        = 5
+	defaultWorkerInterval   = 60 * time.Second
+	defaultWorkerStageTime  = 45 * time.Second
+	defaultWorkerJobTimeout = 45 * time.Second
+	defaultSMTPTimeout      = 15 * time.Second
+)
 
 // jobItem satu baris job yang dipegang worker untuk diproses.
 type jobItem struct {
@@ -41,45 +51,108 @@ type jobItem struct {
 }
 
 func main() {
-	cfg := config.Load()
-	if err := cfg.FailFast(); err != nil {
-		slog.Error("tolak start", "err", err)
+	if err := runWorker(); err != nil {
+		slog.Error("worker berhenti", "err", err)
 		os.Exit(1)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+}
 
-	database, err := db.Connect(ctx, cfg.DatabaseURL, cfg.DatabaseAppURL)
+func runWorker() error {
+	cfg := config.Load()
+	if err := runtimeconfig.FailFast(cfg); err != nil {
+		return fmt.Errorf("tolak start: %w", err)
+	}
+	if err := auth.ConfigureArgon2Concurrency(cfg.Argon2Concurrency); err != nil {
+		return fmt.Errorf("ARGON2_CONCURRENCY tidak valid: %w", err)
+	}
+	if err := validateWorkerProduction(cfg); err != nil {
+		return err
+	}
+	database, err := startWorkerDatabase(cfg)
 	if err != nil {
-		slog.Error("worker: koneksi db gagal", "err", err)
-		os.Exit(1)
+		return err
 	}
 	defer database.Close()
 
 	a := app.New(cfg, database)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
-	go func() {
-		sig := make(chan os.Signal, 1)
-		signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
-		<-sig
-		slog.Info("worker: sinyal berhenti diterima")
-		cancel()
-	}()
-
-	slog.Info("worker berjalan", "interval", "60s")
+	interval := durationEnv("WORKER_INTERVAL", defaultWorkerInterval)
+	slog.Info("worker berjalan", "interval", interval)
 	runOnce(ctx, a) // langsung eksekusi sekali di awal
 
-	ticker := time.NewTicker(60 * time.Second)
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			slog.Info("worker berhenti")
-			return
+			slog.Info("worker: sinyal berhenti diterima; menunggu tahap aktif selesai")
+			return nil
 		case <-ticker.C:
 			runOnce(ctx, a)
 		}
 	}
+}
+
+// validateWorkerProduction mencegah worker production berjalan dengan mode
+// simulasi email. Guard per job di processEmailJob tetap diperlukan bila env
+// berubah setelah startup; development tetap memakai log-only.
+func validateWorkerProduction(cfg *config.Config) error {
+	if cfg == nil {
+		return errors.New("worker: config nil")
+	}
+	production := runtimeconfig.IsProductionEnvironment(cfg.Env)
+	if production && strings.TrimSpace(os.Getenv("SMTP_HOST")) == "" {
+		return errors.New("worker production: SMTP_HOST wajib di-set; mode log-only dinonaktifkan")
+	}
+	if err := validateSMTPSettings(production); err != nil {
+		return fmt.Errorf("worker: %w", err)
+	}
+	return nil
+}
+
+// migrateWorkerWithAppURL adalah seam test; kedua DSN selalu berasal dari
+// Config yang sama dengan ConnectWithPoolConfig setelah bootstrap selesai.
+var migrateWorkerWithAppURL = db.MigrateWithAppURL
+var connectWorkerDB = db.ConnectWithPoolConfig
+
+// migrateWorker adalah opt-in untuk deployment yang memisahkan worker dari
+// API. Jangan aktifkan pada banyak replica tanpa migration lock eksternal.
+func migrateWorker(cfg *config.Config) error {
+	ctx, cancel := context.WithTimeout(context.Background(), durationEnv("MIGRATION_TIMEOUT", 60*time.Second))
+	defer cancel()
+	if err := migrateWorkerWithAppURL(ctx, cfg.DatabaseURL, cfg.DatabaseAppURL, db.EmbeddedMigrations(), slog.Default()); err != nil {
+		return fmt.Errorf("worker: migrasi gagal: %w", err)
+	}
+	return nil
+}
+
+// startWorkerDatabase menjalankan migrasi hanya bila secara eksplisit diaktifkan,
+// kemudian membuka pool. Dipisahkan agar startup test dapat membuktikan urutan
+// fail-fast/migrasi/koneksi tanpa menjalankan loop worker.
+func startWorkerDatabase(cfg *config.Config) (*db.DB, error) {
+	// API tetap menjadi owner migrasi secara default. Operator yang menjalankan
+	// worker terpisah dapat secara eksplisit mengaktifkan migrasi dengan
+	// WORKER_RUN_MIGRATIONS=true; deadline tetap diterapkan.
+	if envBool("WORKER_RUN_MIGRATIONS", false) {
+		if err := migrateWorker(cfg); err != nil {
+			return nil, err
+		}
+	}
+
+	startupCtx, startupCancel := context.WithTimeout(context.Background(), durationEnv("STARTUP_TIMEOUT", 30*time.Second))
+	database, err := connectWorkerDB(startupCtx, cfg.DatabaseURL, cfg.DatabaseAppURL, cfg.DBPool)
+	startupErr := startupCtx.Err()
+	startupCancel()
+	if err != nil {
+		return nil, fmt.Errorf("worker: koneksi db gagal: %w", err)
+	}
+	if startupErr != nil {
+		database.Close()
+		return nil, fmt.Errorf("worker: startup melampaui batas waktu: %w", startupErr)
+	}
+	return database, nil
 }
 
 // runOnce menjalankan seluruh job siklus worker. Setiap tahap dibungkus
@@ -88,11 +161,15 @@ func runOnce(ctx context.Context, a *app.App) {
 	safeRun(ctx, a, "retensi", runRetention)
 	safeRun(ctx, a, "email", runEmailJobs)
 	safeRun(ctx, a, "proctor-snapshots", cleanupProctorSnapshots)
+	safeRun(ctx, a, "student-import-idempotency", cleanupStudentImportIdempotency)
 }
 
-// safeRun menjalankan satu tahap worker dengan perlindungan recover:
-// panic → log error + stack (log server), loop tetap hidup.
+// safeRun menjalankan satu tahap worker dengan deadline dan perlindungan
+// recover. Operasi DB/SMTP harus memakai ctx yang diteruskan agar batas waktu
+// benar-benar cooperative; panic satu tahap tetap tidak mematikan loop.
 func safeRun(ctx context.Context, a *app.App, tahap string, fn func(context.Context, *app.App)) {
+	stageCtx, cancel := context.WithTimeout(ctx, durationEnv("WORKER_STAGE_TIMEOUT", defaultWorkerStageTime))
+	defer cancel()
 	defer func() {
 		if rec := recover(); rec != nil {
 			stack := make([]byte, 8192)
@@ -101,7 +178,10 @@ func safeRun(ctx context.Context, a *app.App, tahap string, fn func(context.Cont
 				"tahap", tahap, "err", rec, "stack", string(stack[:n]))
 		}
 	}()
-	fn(ctx, a)
+	fn(stageCtx, a)
+	if err := stageCtx.Err(); err != nil && ctx.Err() == nil {
+		slog.Warn("worker: batas waktu tahap terlampaui", "tahap", tahap, "err", err)
+	}
 }
 
 // runRetention menandai tenant hak aksesnya berakhir → mode baca-saja
@@ -157,17 +237,27 @@ func runEmailJobs(ctx context.Context, a *app.App) {
 		slog.Warn("worker email query gagal", "err", err)
 		return
 	}
+	defer rows.Close()
 	var jobs []jobItem
 	for rows.Next() {
 		var it jobItem
 		if err := rows.Scan(&it.ID, &it.Payload); err != nil {
+			slog.Warn("worker email scan gagal", "err", err)
 			continue
 		}
 		jobs = append(jobs, it)
 	}
+	if err := rows.Err(); err != nil {
+		slog.Warn("worker email rows gagal", "err", err)
+		return
+	}
 	rows.Close()
 
 	for _, jb := range jobs {
+		if ctx.Err() != nil {
+			return
+		}
+		jobCtx, jobCancel := context.WithTimeout(ctx, durationEnv("WORKER_JOB_TIMEOUT", defaultWorkerJobTimeout))
 		// Recover per job: panic satu job dianggap kegagalan job itu —
 		// dicatat dengan stack, siklus & job lain lanjut.
 		derr := func() (err error) {
@@ -180,8 +270,9 @@ func runEmailJobs(ctx context.Context, a *app.App) {
 					err = fmt.Errorf("panic job email: %v", rec)
 				}
 			}()
-			return processEmailJob(ctx, a, jb)
+			return processEmailJob(jobCtx, a, jb)
 		}()
+		jobCancel()
 		markEmailOutcome(ctx, a, jb.ID, derr)
 	}
 }
@@ -196,10 +287,17 @@ type emailPayload struct {
 	Text    string `json:"text"` // alias Body
 }
 
-// processEmailJob mengirim satu email job.
-// Bila SMTP_HOST diset → kirim via net/smtp (tanpa library tambahan);
-// selain itu log-only dan dianggap sukses (mode simulasi dev).
-func processEmailJob(_ context.Context, _ *app.App, jb jobItem) error {
+// processEmailJob mengirim satu email job. SMTP_HOST kosong hanya diperbolehkan
+// pada development (log-only); production mengembalikan error agar job masuk
+// mekanisme retry dan tidak pernah ditandai done secara palsu.
+func processEmailJob(ctx context.Context, a *app.App, jb jobItem) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	host := strings.TrimSpace(os.Getenv("SMTP_HOST"))
+	if host == "" && isProductionEnvironment(a) {
+		return errors.New("SMTP_HOST kosong pada production; job email gagal dan akan diretry")
+	}
 	var p emailPayload
 	if err := json.Unmarshal(jb.Payload, &p); err != nil {
 		return fmt.Errorf("payload tidak valid: %w", err)
@@ -217,18 +315,36 @@ func processEmailJob(_ context.Context, _ *app.App, jb jobItem) error {
 		return errors.New("payload email tanpa penerima (to) yang valid")
 	}
 	subject := sanitizeHeader(p.Subject)
-	if host := strings.TrimSpace(os.Getenv("SMTP_HOST")); host != "" {
-		if err := sendViaSMTP(host, to, subject, body); err != nil {
+	if host != "" {
+		if err := sendViaSMTPContextForEnvironment(ctx, host, to, subject, body, isProductionEnvironment(a)); err != nil {
 			return fmt.Errorf("smtp kirim: %w", err)
 		}
 		slog.Info("job email terkirim (SMTP)", "id", jb.ID, "to", to, "subject", subject)
 		return nil
 	}
-	// Log-only: SMTP belum dikonfigurasi — isi email dijejak di log agar
-	// bisa diaudit; job tetap sukses sesuai kebijakan simulasi.
-	slog.Info("job email (log-only, SMTP_HOST belum diset)",
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Log-only hanya untuk development; isi email dijejak agar alur lokal dapat
+	// diaudit. Guard di atas mencegah cabang ini berjalan pada production.
+	slog.Info("job email (log-only development, SMTP_HOST belum diset)",
 		"id", jb.ID, "to", to, "subject", subject, "payload", string(jb.Payload))
 	return nil
+}
+
+func isProductionEnvironment(a *app.App) bool {
+	if a != nil && a.Cfg != nil {
+		// Config yang eksplisit kosong/invalid tidak boleh jatuh ke log-only;
+		// startup FailFast akan melaporkannya, guard per-job tetap fail-closed.
+		return runtimeconfig.IsProductionEnvironment(a.Cfg.Env)
+	}
+	// Helper tanpa App juga fail-closed: unset tidak boleh mengaktifkan
+	// log-only development. Hanya development/test eksplisit yang dikecualikan.
+	raw, ok := os.LookupEnv("APP_ENV")
+	if !ok {
+		return true
+	}
+	return runtimeconfig.IsProductionEnvironment(raw)
 }
 
 // sanitizeHeader mencegah header injection: buang CR/LF dari nilai header.
@@ -238,34 +354,11 @@ func sanitizeHeader(v string) string {
 	return strings.TrimSpace(v)
 }
 
-// sendViaSMTP mengirim email sederhana (text/plain) via net/smtp.
-// SMTP_PORT default 587; SMTP_FROM default no-reply@flowcbt.local;
-// SMTP_USER/SMTP_PASS (plain auth, hanya bila user diset).
+// sendViaSMTP mempertahankan helper lama untuk pemanggil yang sudah ada.
+// Kode produksi memakai sendViaSMTPContext agar cancellation dan deadline
+// pekerjaan ikut berlaku selama dial, handshake, dan pengiriman DATA.
 func sendViaSMTP(host, to, subject, body string) error {
-	host = strings.TrimSpace(host)
-	port := strings.TrimSpace(os.Getenv("SMTP_PORT"))
-	if port == "" {
-		port = "587"
-	}
-	from := sanitizeHeader(os.Getenv("SMTP_FROM"))
-	if from == "" {
-		from = "no-reply@flowcbt.local"
-	}
-	var auth smtp.Auth
-	if user := os.Getenv("SMTP_USER"); user != "" {
-		auth = smtp.PlainAuth("", user, os.Getenv("SMTP_PASS"), host)
-	}
-	msg := bytes.Join([][]byte{
-		[]byte("From: " + from),
-		[]byte("To: " + to),
-		[]byte("Subject: " + subject),
-		[]byte("MIME-Version: 1.0"),
-		[]byte("Content-Type: text/plain; charset=UTF-8"),
-		[]byte("Date: " + time.Now().Format(time.RFC1123Z)),
-		[]byte(""),
-		[]byte(body),
-	}, []byte("\r\n"))
-	return smtp.SendMail(host+":"+port, auth, from, []string{to}, msg)
+	return sendViaSMTPContext(context.Background(), host, to, subject, body)
 }
 
 // markEmailOutcome mencatat hasil proses job:
@@ -274,6 +367,11 @@ func sendViaSMTP(host, to, subject, body string) error {
 //     (+ last_error); selain itu tetap pending dengan backoff
 //     run_at = now() + 2^attempts_epoch menit.
 func markEmailOutcome(ctx context.Context, a *app.App, id int64, deliverErr error) {
+	// Hasil pengiriman tetap perlu dicatat walaupun job context baru saja
+	// timeout/dibatalkan. Gunakan context baru yang tetap dibatasi agar
+	// shutdown tidak menggantung pada update DB.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), durationEnv("WORKER_DB_TIMEOUT", 10*time.Second))
+	defer cancel()
 	if deliverErr == nil {
 		if _, err := a.DB.Admin.Exec(ctx,
 			`UPDATE jobs SET status='done', attempts=attempts+1 WHERE id=$1 AND status='pending'`, id); err != nil {
@@ -300,6 +398,21 @@ func markEmailOutcome(ctx context.Context, a *app.App, id int64, deliverErr erro
 		"id", id, "err", deliverErr)
 }
 
+// cleanupStudentImportIdempotency menegakkan replay ciphertext 24 jam dan
+// tombstone 7 hari. Setelah tombstone dihapus key lama tidak lagi dikenali;
+// import baru wajib UUID baru. Hanya jumlah baris/error DB yang dicatat;
+// response/key/secret tidak pernah log.
+func cleanupStudentImportIdempotency(ctx context.Context, a *app.App) {
+	affected, err := students.CleanupExpiredStudentImportIdempotency(ctx, a.DB.Admin, time.Now().UTC())
+	if err != nil {
+		slog.Warn("worker pembersihan idempotensi import siswa gagal", "err", err)
+		return
+	}
+	if affected > 0 {
+		slog.Info("worker pembersihan idempotensi import siswa", "jumlah", affected)
+	}
+}
+
 // cleanupProctorSnapshots menghapus baris snapshot yang kedaluwarsa
 // (expires_at < now); berkas fisik tetap dibiarkan v1.
 func cleanupProctorSnapshots(ctx context.Context, a *app.App) {
@@ -308,4 +421,32 @@ func cleanupProctorSnapshots(ctx context.Context, a *app.App) {
 	if err != nil {
 		slog.Warn("worker pembersihan snapshot gagal", "err", err)
 	}
+}
+
+func durationEnv(key string, fallback time.Duration) time.Duration {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	if value, err := time.ParseDuration(raw); err == nil && value > 0 {
+		return value
+	}
+	if seconds, err := strconv.Atoi(raw); err == nil && seconds > 0 {
+		return time.Duration(seconds) * time.Second
+	}
+	slog.Warn("durasi worker tidak valid; memakai default", "key", key, "value", raw, "default", fallback)
+	return fallback
+}
+
+func envBool(key string, fallback bool) bool {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	value, err := strconv.ParseBool(raw)
+	if err != nil {
+		slog.Warn("boolean worker tidak valid; memakai default", "key", key, "value", raw, "default", fallback)
+		return fallback
+	}
+	return value
 }

@@ -1,6 +1,34 @@
 [Unit]
-Description=FlowCBT watchdog — cek layanan tiap 5 menit
+Description=FlowCBT watchdog HTTP health/ready dan pg_isready network
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=oneshot
+User=flowcbt
+Group=flowcbt
+EnvironmentFile=-/opt/flowcbt/flowcbt.env
+Environment=WATCHDOG_STATUS_FILE=/opt/flowcbt/data/status.txt
 ExecStart=/opt/flowcbt/bin/watchdog.sh
+TimeoutStartSec=45
+TimeoutStopSec=10
+UMask=0077
+MemoryMax=64M
+CPUQuota=20%
+TasksMax=16
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+AmbientCapabilities=
+LockPersonality=true
+ReadWritePaths=/opt/flowcbt/data

@@ -234,20 +234,11 @@ func (m *Module) pdfCards(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	buf, err := m.renderCardsPDF(meta, profile, rows, m.publicBaseURL())
-	if err != nil {
-		httpx.Error(w, err)
-		return
-	}
 	filename := "kartu-" + safeCode(meta.ExamCode)
 	if studentID != "" {
 		filename += "-" + safeCode(rows[0].StudentCode)
 	}
-	w.Header().Set("Content-Type", "application/pdf")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Cache-Control", "no-store")
-	contentDisposition(w, filename+".pdf")
-	_, _ = w.Write(buf)
+	m.serveCardsPDF(w, filename+".pdf", meta, profile, rows, m.publicBaseURL(), tenantID)
 }
 
 func safeCode(s string) string {

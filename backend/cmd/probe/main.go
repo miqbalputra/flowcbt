@@ -1,34 +1,77 @@
 // main — util sementara smoke test modul exams (DIHAPUS setelah uji).
 // Menyiapkan: kelas + siswa pada tenant ujian (11c96089), lalu mencetak
-// token siswa yang dipakai curl.
+// token siswa yang dipakai curl. DATABASE_URL/DATABASE_APP_URL/JWT_SECRET dibaca
+// dari config; bootstrap/migrasi mendahului guarded pool. SMOKE_TENANT_ID dapat
+// override tenant dan seluruh query smoke dibatasi 15 detik.
 package main
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 
+	"flowcbt/backend/cmd/internal/runtimeconfig"
 	"flowcbt/backend/internal/auth"
-
-	"github.com/jackc/pgx/v5/pgxpool"
+	"flowcbt/backend/internal/config"
+	"flowcbt/backend/internal/db"
 )
 
-const (
-	dsn    = "postgres://flowcbt:flowcbt_dev@127.0.0.1:5433/flowcbt"
-	tenant = "11c96089-5518-451e-b0e0-a74d22bf796b" // tenant ujian smoke
-	secret = "dev-secret-change-me-in-production"
-)
+const defaultTenant = "11c96089-5518-451e-b0e0-a74d22bf796b" // tenant ujian smoke
+
+var migrateProbeWithAppURL = db.MigrateWithAppURL
+
+func migrateProbe(ctx context.Context, cfg *config.Config) error {
+	return migrateProbeWithAppURL(ctx, cfg.DatabaseURL, cfg.DatabaseAppURL, db.EmbeddedMigrations(), slog.Default())
+}
+
+func probeMigrationTimeout() time.Duration {
+	const fallback = time.Minute
+	raw := strings.TrimSpace(os.Getenv("MIGRATION_TIMEOUT"))
+	if raw == "" {
+		return fallback
+	}
+	if value, err := time.ParseDuration(raw); err == nil && value > 0 {
+		return value
+	}
+	if seconds, err := strconv.Atoi(raw); err == nil && seconds > 0 {
+		return time.Duration(seconds) * time.Second
+	}
+	return fallback
+}
 
 func main() {
-	ctx := context.Background()
-	pool, err := pgxpool.New(ctx, dsn)
+	cfg := config.Load()
+	if err := runtimeconfig.FailFast(cfg); err != nil {
+		fmt.Println("config:", err)
+		os.Exit(1)
+	}
+	migrationCtx, migrationCancel := context.WithTimeout(context.Background(), probeMigrationTimeout())
+	err := migrateProbe(migrationCtx, cfg)
+	migrationCancel()
+	if err != nil {
+		fmt.Println("migrasi:", err)
+		os.Exit(1)
+	}
+	tenant := os.Getenv("SMOKE_TENANT_ID")
+	if tenant == "" {
+		tenant = defaultTenant
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	database, err := db.ConnectWithPoolConfig(ctx, cfg.DatabaseURL, cfg.DatabaseAppURL, cfg.DBPool)
 	if err != nil {
 		fmt.Println("pool:", err)
 		os.Exit(1)
 	}
-	defer pool.Close()
+	defer database.Close()
+	// Query smoke memang membutuhkan admin; pool app tetap dibuka dan diverifikasi
+	// oleh ConnectWithPoolConfig agar startup memakai guard yang sama dengan API.
+	pool := database.Admin
 
 	// Kelas XI IPA 1 (tenant smoke) — buat bila belum ada.
 	var classID string
@@ -65,7 +108,7 @@ func main() {
 	}
 
 	// Token siswa (role=student, TTL 2 jam).
-	at, terr := auth.SignAccessToken(secret, &auth.Claims{
+	at, terr := auth.SignAccessToken(cfg.JWTSecret, &auth.Claims{
 		UserID: stuID, TenantID: tenant, Role: "student", Typ: "student", SID: stuID,
 	}, 2*time.Hour)
 	if terr != nil {

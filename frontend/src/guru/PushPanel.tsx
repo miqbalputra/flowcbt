@@ -85,7 +85,7 @@ export default function PushPanel() {
           <span aria-hidden className="mt-0.5 shrink-0 text-muted"><IconBell size={13} /></span>
           <span>
             <strong className="text-text">Status perangkat ini:</strong> {LABEL[state]}.
-            {state === 'denied' && ' Buka ikon gembok pada bilah alamat browser → Notifikasi → Izinkan, lalu muat ulang halaman.'}
+            {state === 'denied' && ' Buka ikon gembok pada bilah alamat browser, pilih Notifikasi, lalu pilih Izinkan, kemudian muat ulang halaman.'}
             {state === 'unsupported' && ' Gunakan Chrome, Edge, atau Safari terbaru untuk menerima notifikasi.'}
           </span>
         </p>

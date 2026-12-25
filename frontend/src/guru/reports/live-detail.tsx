@@ -243,11 +243,15 @@ export default function ReportLiveExam() {
   }
 
   async function extendTime() {
-    if (!extending) return
+    if (!extending?.attempt_id) return
+    if (!['in_progress', 'working'].includes(String(extending.status ?? ''))) {
+      toast('Waktu hanya dapat ditambah saat percobaan sedang berjalan', 'error')
+      return
+    }
     if (!(extraMinutes > 0)) { toast('Isi durasi tambahan (menit)', 'error'); return }
     setBusy(true)
     try {
-      await send(`/exams/${exam.id}/participants/${extending.student_id}/extend-time`, { seconds: extraMinutes * 60 }, 'PUT')
+      await send(`/exams/${exam.id}/participants/${extending.student_id}/extend-time`, { seconds: extraMinutes * 60 }, 'POST')
       toast(`+${extraMinutes} menit untuk ${String(extending.name ?? 'siswa')}`, 'success')
       setExtending(null)
       refresh()
@@ -259,10 +263,10 @@ export default function ReportLiveExam() {
   }
 
   async function resetAttempt() {
-    if (!resetting) return
+    if (!resetting?.attempt_id) return
     setBusy(true)
     try {
-      await api(`/exams/${exam.id}/participants/${resetting.student_id}/reset-attempt`, { method: 'PUT' })
+      await api(`/exams/${exam.id}/participants/${resetting.student_id}/reset-attempt`, { method: 'POST' })
       toast(`Percobaan ${String(resetting.name ?? '')} direset — siswa bisa mengerjakan ulang`, 'success')
       setResetting(null)
       refresh()
@@ -274,10 +278,14 @@ export default function ReportLiveExam() {
   }
 
   async function forceSubmit() {
-    if (!forcing) return
+    if (!forcing?.attempt_id) return
+    if (!['in_progress', 'working'].includes(String(forcing.status ?? ''))) {
+      toast('Hanya percobaan yang sedang berjalan dapat dipaksa selesai', 'error')
+      return
+    }
     setBusy(true)
     try {
-      await api(`/exams/${exam.id}/participants/${forcing.student_id}/force-submit`, { method: 'PUT' })
+      await api(`/exams/${exam.id}/participants/${forcing.student_id}/force-submit`, { method: 'POST' })
       toast(`${String(forcing.name ?? '')} dipaksa selesai`, 'success')
       setForcing(null)
       refresh()
@@ -507,8 +515,10 @@ export default function ReportLiveExam() {
                   const violations = Number(s.violations ?? 0)
                   const answered = Number(s.answered ?? 0)
                   const totalQ = Number(s.total ?? 0)
+                  const hasAttempt = Boolean(s.attempt_id)
+                  const active = ['in_progress', 'working'].includes(String(s.status ?? ''))
                   return (
-                    <tr key={String(s.attempt_id ?? s.student_id ?? i)}>
+                    <tr key={String(s.attempt_id ?? `${s.student_id ?? i}-${s.attempt_no ?? 0}`)}>
                       <td data-th="Nama">
                         <div className="min-w-0">
                           <span className="block font-semibold">{String(s.name ?? '—')}</span>
@@ -565,15 +575,29 @@ export default function ReportLiveExam() {
                           : s.final_score !== undefined && s.final_score !== null ? String(s.final_score) : '—'}
                       </td>
                       <td data-th="Aksi">
-                        <div className="flex flex-wrap justify-end gap-1.5 sm:justify-start">
-                          <button type="button" className="btn-ghost btn-sm" onClick={() => { setExtraMinutes(5); setExtending(s) }}>
-                            + Waktu
-                          </button>
-                          <button type="button" className="btn-quiet btn-sm" onClick={() => setResetting(s)}>Reset</button>
-                          <button type="button" className="btn-quiet btn-sm !text-danger" onClick={() => setForcing(s)}>
-                            Paksa selesai
-                          </button>
-                        </div>
+                        {hasAttempt ? (
+                          <div className="flex flex-wrap justify-end gap-1.5 sm:justify-start">
+                            <button
+                              type="button"
+                              className="btn-ghost btn-sm"
+                              disabled={!active || busy}
+                              title={active ? 'Tambah waktu percobaan' : 'Hanya tersedia saat siswa sedang mengerjakan'}
+                              onClick={() => { setExtraMinutes(5); setExtending(s) }}
+                            >
+                              + Waktu
+                            </button>
+                            <button type="button" className="btn-quiet btn-sm" disabled={busy} onClick={() => setResetting(s)}>Reset</button>
+                            <button
+                              type="button"
+                              className="btn-quiet btn-sm !text-danger"
+                              disabled={!active || busy}
+                              title={active ? 'Kumpulkan jawaban sekarang' : 'Hanya tersedia saat siswa sedang mengerjakan'}
+                              onClick={() => setForcing(s)}
+                            >
+                              Paksa selesai
+                            </button>
+                          </div>
+                        ) : <span className="text-xs text-muted">Belum ada percobaan</span>}
                       </td>
                     </tr>
                   )

@@ -12,6 +12,7 @@ import {
   Callout,
   EmptyState,
   ErrorBox,
+  LoadMore,
   PageHeader,
   Panel,
   ProgressBar,
@@ -27,10 +28,12 @@ import {
   copyText,
   errMessage,
   fmtDateTime,
-  qRows,
+  qs,
+  toWibInput,
   unwrap,
-  unwrapList,
+  wibInputToIso,
 } from '../types'
+import { useCursorPagination } from '../useCursorPagination'
 import {
   IconCalendar,
   IconChart2,
@@ -46,14 +49,6 @@ import {
   IconStudents,
   IconX,
 } from '@/components/icons'
-
-/** ISO → nilai input datetime-local (zona lokal WIB area guru) */
-function toLocalInput(iso: string): string {
-  const d = new Date(iso)
-  if (isNaN(d.getTime())) return ''
-  const pad = (n: number) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
-}
 
 type Sched = { open_at: string; close_at: string; duration_minutes: number }
 const EMPTY_SCHED: Sched = { open_at: '', close_at: '', duration_minutes: 60 }
@@ -91,19 +86,22 @@ export default function ExamDetail() {
   const [search, setSearch] = useState('')
 
   const exam = useQuery({ queryKey: ['exam', id], queryFn: async () => unwrap(await api(`/exams/${id}`)) })
-  const attempts = useQuery({ queryKey: ['exams', id, 'attempts'], queryFn: async () => unwrapList(await api(`/exams/${id}/attempts`)) })
+  const attempts = useCursorPagination(
+    ['exams', id, 'attempts'],
+    cursor => `/exams/${id}/attempts${qs({ limit: 50, cursor: cursor || undefined })}`,
+  )
 
   const e = exam.data ? asDict(exam.data) : {}
   const isPublished = String(e.status ?? '') === 'published'
-  const rows = qRows(attempts)
+  const rows = attempts.rows
 
   // isi form jadwal dari server sekali, tanpa menimpa editan berjalan
   useEffect(() => {
     if (!exam.data) return
     const d = asDict(exam.data)
     setSched({
-      open_at: toLocalInput(String(d.open_at ?? '')),
-      close_at: toLocalInput(String(d.close_at ?? '')),
+      open_at: toWibInput(d.open_at),
+      close_at: toWibInput(d.close_at),
       duration_minutes: Number(d.duration_minutes ?? 60),
     })
   }, [exam.data])
@@ -116,15 +114,39 @@ export default function ExamDetail() {
   }
 
   async function saveSchedule() {
-    if (!sched.open_at || !sched.close_at) { toast('Isi jadwal buka & tutup dulu', 'error'); return }
-    if (new Date(sched.close_at) <= new Date(sched.open_at)) { toast('Tutup harus setelah dibuka', 'error'); return }
+    const openAt = wibInputToIso(sched.open_at)
+    const closeAt = wibInputToIso(sched.close_at)
+    if (!openAt || !closeAt) { toast('Isi jadwal buka & tutup yang valid dalam WIB', 'error'); return }
+    if (Date.parse(closeAt) <= Date.parse(openAt)) { toast('Tutup harus setelah dibuka', 'error'); return }
+    if (!Number.isInteger(sched.duration_minutes) || sched.duration_minutes < 1 || sched.duration_minutes > 600) {
+      toast('Durasi harus berupa bilangan bulat 1–600 menit', 'error')
+      return
+    }
+    if (!e.name || !e.question_set_id) { toast('Data ujian belum lengkap; muat ulang halaman', 'error'); return }
     setBusy(true)
     try {
+      // updateExam memakai saveExamReq yang sama dengan create: field wajib
+      // dan aturan lain harus ikut dikirim agar tidak ter-reset/diabaikan.
       await send(`/exams/${id}`, ({
-          open_at: new Date(sched.open_at).toISOString(),
-          close_at: new Date(sched.close_at).toISOString(),
-          duration_minutes: sched.duration_minutes || undefined,
-        }), 'PUT')
+        name: e.name,
+        question_set_id: e.question_set_id,
+        open_at: openAt,
+        close_at: closeAt,
+        duration_minutes: sched.duration_minutes,
+        time_style: e.time_style,
+        max_attempts: e.max_attempts,
+        score_policy: e.score_policy,
+        show_score_immediately: e.show_score_immediately,
+        show_explanation: e.show_explanation,
+        shuffle_questions: e.shuffle_questions,
+        shuffle_options: e.shuffle_options,
+        free_navigation: e.free_navigation,
+        require_all_answered: e.require_all_answered,
+        login_mode: e.login_mode,
+        guest_nis_required: e.guest_nis_required,
+        passing_score: e.passing_score ?? undefined,
+        anti_cheat: e.anti_cheat,
+      }), 'PUT')
       toast('Jadwal ujian diperbarui', 'success')
       refresh()
     } catch (err) {
@@ -150,11 +172,15 @@ export default function ExamDetail() {
   }
 
   async function extendTime() {
-    if (!extend) return
+    if (!extend?.id) return
+    if (!['in_progress', 'working'].includes(String(extend.status ?? ''))) {
+      toast('Waktu hanya dapat ditambah saat percobaan sedang berjalan', 'error')
+      return
+    }
     if (!(extendMinutes > 0)) { toast('Isi durasi tambahan (menit)', 'error'); return }
     setBusy(true)
     try {
-      await send(`/exams/${id}/participants/${extend.student_id}/extend-time`, { seconds: extendMinutes * 60 }, 'PUT')
+      await send(`/exams/${id}/participants/${extend.student_id}/extend-time`, { seconds: extendMinutes * 60 }, 'POST')
       toast(`+${extendMinutes} menit untuk ${String(extend.student_name ?? 'siswa')}`, 'success')
       setExtend(null)
       refresh()
@@ -166,10 +192,10 @@ export default function ExamDetail() {
   }
 
   async function resetAttempt() {
-    if (!resetting) return
+    if (!resetting?.id) return
     setBusy(true)
     try {
-      await api(`/exams/${id}/participants/${resetting.student_id}/reset-attempt`, { method: 'PUT' })
+      await api(`/exams/${id}/participants/${resetting.student_id}/reset-attempt`, { method: 'POST' })
       toast(`Percobaan ${String(resetting.student_name ?? '')} direset`, 'success')
       setResetting(null)
       refresh()
@@ -181,10 +207,14 @@ export default function ExamDetail() {
   }
 
   async function forceSubmit() {
-    if (!forcing) return
+    if (!forcing?.id) return
+    if (!['in_progress', 'working'].includes(String(forcing.status ?? ''))) {
+      toast('Hanya percobaan yang sedang berjalan dapat dipaksa selesai', 'error')
+      return
+    }
     setBusy(true)
     try {
-      await api(`/exams/${id}/participants/${forcing.student_id}/force-submit`, { method: 'PUT' })
+      await api(`/exams/${id}/participants/${forcing.student_id}/force-submit`, { method: 'POST' })
       toast(`${String(forcing.student_name ?? '')} dipaksa selesai`, 'success')
       setForcing(null)
       refresh()
@@ -437,6 +467,14 @@ export default function ExamDetail() {
         icon={<IconStudents size={15} />}
         action={<span className="chip mono">{rows.length}</span>}
         flush
+        footer={attempts.next ? (
+          <LoadMore
+            count={rows.length}
+            label="peserta"
+            busy={attempts.isFetchingNextPage}
+            onClick={() => void attempts.fetchNextPage()}
+          />
+        ) : undefined}
       >
         <div className="border-b border-border p-3">
           <TableToolbar count={shown.length} label="peserta">
@@ -452,7 +490,7 @@ export default function ExamDetail() {
 
         {attempts.isLoading ? (
           <div className="p-3"><SkeletonRows rows={4} cols={5} /></div>
-        ) : attempts.isError ? (
+        ) : attempts.isError && rows.length === 0 ? (
           <div className="p-3"><ErrorBox error={attempts.error} onRetry={() => void attempts.refetch()} /></div>
         ) : rows.length === 0 ? (
           <EmptyState icon={<IconStudents size={20} />} title="Belum ada yang mengerjakan" />
@@ -479,6 +517,7 @@ export default function ExamDetail() {
                   const answered = Number(r.answered ?? r.progress_answered ?? 0)
                   const total = Number(r.total_questions ?? r.progress_total ?? 0)
                   const score = r.score ?? r.final_score ?? '—'
+                  const active = ['in_progress', 'working'].includes(String(r.status ?? ''))
                   return (
                     <tr key={r.id ?? i}>
                       <td data-th="Siswa" className="font-medium">
@@ -520,16 +559,20 @@ export default function ExamDetail() {
                           <button
                             type="button"
                             className="btn-ghost btn-sm"
+                            disabled={!active || busy}
+                            title={active ? 'Tambah waktu percobaan' : 'Hanya tersedia saat siswa sedang mengerjakan'}
                             onClick={() => { setExtendMinutes(5); setExtend(r) }}
                           >
                             + Waktu
                           </button>
-                          <button type="button" className="btn-quiet btn-sm" onClick={() => setResetting(r)}>
+                          <button type="button" className="btn-quiet btn-sm" disabled={busy} onClick={() => setResetting(r)}>
                             Reset
                           </button>
                           <button
                             type="button"
                             className="btn-ghost btn-sm"
+                            disabled={!active || busy}
+                            title={active ? 'Kumpulkan jawaban sekarang' : 'Hanya tersedia saat siswa sedang mengerjakan'}
                             onClick={() => setForcing(r)}
                           >
                             <span className="text-danger">Paksa selesai</span>
@@ -541,6 +584,11 @@ export default function ExamDetail() {
                 })}
               </tbody>
             </table>
+          </div>
+        )}
+        {attempts.isError && rows.length > 0 && (
+          <div className="border-t border-border p-3">
+            <ErrorBox error={attempts.error} onRetry={() => void attempts.refetch()} />
           </div>
         )}
       </Panel>

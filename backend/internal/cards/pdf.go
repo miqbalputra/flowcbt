@@ -2,11 +2,14 @@ package cards
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"fmt"
 	"image"
 	_ "image/gif"
 	_ "image/jpeg"
-	_ "image/png"
+	"image/png"
+	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -41,11 +44,39 @@ func u(x float64) float64 { return x * 210.0 / pageU }
 // pt mengonversi ukuran font dari unit template ke pt (fpdf bekerja dalam pt).
 func pt(sizeU float64) float64 { return u(sizeU) * 72.0 / 25.4 }
 
-// renderCardsPDF — dokumen PDF kartu peserta: 3 peserta per halaman, tiap peserta
-// 2 salinan (PANITIA kiri, PESERTA kanan), meniru template kartu TKA.
-func (m *Module) renderCardsPDF(meta *examMeta, profile *schoolProfile, rows []cardRow, baseURL string) ([]byte, error) {
+const (
+	defaultMaxCardsPDFRows   = 2000
+	maxCardsPDFRowsHardLimit = 10000
+)
+
+// renderCardsPDF — wrapper compat untuk test/pemanggil lama. Produksi memakai
+// serveCardsPDF/renderCardsPDFTo agar tidak menggandakan seluruh PDF di RAM.
+func (m *Module) renderCardsPDF(meta *examMeta, profile *schoolProfile, rows []cardRow, baseURL string, tenantIDs ...string) ([]byte, error) {
+	var buf bytes.Buffer
+	if err := m.renderCardsPDFTo(&buf, meta, profile, rows, baseURL, tenantIDs...); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// renderCardsPDFTo menulis dokumen PDF kartu peserta: 3 peserta per halaman,
+// tiap peserta 2 salinan. Image resource di-reuse berdasarkan hash konten.
+func (m *Module) renderCardsPDFTo(output io.Writer, meta *examMeta, profile *schoolProfile, rows []cardRow, baseURL string, tenantIDs ...string) error {
 	if len(rows) == 0 {
-		return nil, httpx.NewErr(http.StatusNotFound, "NO_PARTICIPANTS", "Belum ada peserta untuk ujian ini")
+		return httpx.NewErr(http.StatusNotFound, "NO_PARTICIPANTS", "Belum ada peserta untuk ujian ini")
+	}
+	maxRows := defaultMaxCardsPDFRows
+	if m.a != nil && m.a.Cfg != nil && m.a.Cfg.CardsMaxPDFRows > 0 {
+		maxRows = m.a.Cfg.CardsMaxPDFRows
+	}
+	if maxRows > maxCardsPDFRowsHardLimit {
+		maxRows = maxCardsPDFRowsHardLimit
+	}
+	if len(rows) > maxRows {
+		return httpx.NewErr(http.StatusRequestEntityTooLarge, "CARDS_TOO_LARGE", "Jumlah kartu melebihi batas; unduh per siswa atau dalam batch lebih kecil")
+	}
+	if output == nil {
+		return fmt.Errorf("output PDF tidak valid")
 	}
 	pdf := fpdf.New("P", "mm", "A4", "")
 	pdf.SetMargins(0, 0, 0)
@@ -53,13 +84,12 @@ func (m *Module) renderCardsPDF(meta *examMeta, profile *schoolProfile, rows []c
 	pdf.SetTitle("Kartu Peserta — "+meta.Name, true)
 	pdf.SetCreator("FlowCBT", true)
 	if info := pdf.RegisterImageOptionsReader("emblem", fpdf.ImageOptions{ImageType: "PNG"}, bytes.NewReader(emblemPNG)); info == nil {
-		return nil, pdf.Error()
+		return pdf.Error()
 	}
 
 	year := meta.OpenAt.Year()
 	cardX := [2]float64{u(42), u(443)}
 	cardY := [3]float64{u(88), u(374), u(660)}
-
 	for start := 0; start < len(rows); start += 3 {
 		end := start + 3
 		if end > len(rows) {
@@ -70,17 +100,47 @@ func (m *Module) renderCardsPDF(meta *examMeta, profile *schoolProfile, rows []c
 		pageFooter(pdf, meta, baseURL)
 		for i, c := range rows[start:end] {
 			y := cardY[i]
+			photoName := cardImageName("foto-", c.PhotoURL)
+			qrName := cardImageName("qr-", cardQRPayload(meta, c))
 			for col, role := range [2]string{"PANITIA", "PESERTA"} {
-				m.drawCard(pdf, cardX[col], y, meta, profile, c, role,
-					fmt.Sprintf("qr-%d-%d-%s", start, i, role), fmt.Sprintf("foto-%d-%d-%s", start, i, role))
+				m.drawCard(pdf, cardX[col], y, meta, profile, c, role, qrName, photoName, tenantIDs...)
 			}
 		}
 	}
-	var buf bytes.Buffer
-	if err := pdf.Output(&buf); err != nil {
-		return nil, err
+	return pdf.Output(output)
+}
+
+func cardImageName(prefix, value string) string {
+	digest := sha256.Sum256([]byte(value))
+	return prefix + fmt.Sprintf("%x", digest)
+}
+
+func cardQRPayload(meta *examMeta, c cardRow) string {
+	return fmt.Sprintf("FLOWCBT|%s|%s|%s", meta.ExamCode, c.Number, c.StudentCode)
+}
+
+// serveCardsPDF merupakan jalur produksi streaming berbasis temporary file.
+func (m *Module) serveCardsPDF(w http.ResponseWriter, filename string, meta *examMeta, profile *schoolProfile, rows []cardRow, baseURL, tenantID string) {
+	tmp, err := os.CreateTemp("", "flowcbt-cards-*.pdf")
+	if err != nil {
+		httpx.Error(w, err)
+		return
 	}
-	return buf.Bytes(), nil
+	defer httpx.CleanupTempFile(tmp)
+	if err := m.renderCardsPDFTo(tmp, meta, profile, rows, baseURL, tenantID); err != nil {
+		httpx.Error(w, err)
+		return
+	}
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		httpx.Error(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/pdf")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
+	contentDisposition(w, filename)
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.Copy(w, tmp)
 }
 
 // text menulis satu baris teks dengan baseline persis di (x, y) — seperti Tm pada
@@ -120,7 +180,7 @@ func pageFooter(pdf *fpdf.Fpdf, meta *examMeta, baseURL string) {
 
 // drawCard — satu kartu peserta, geometri persis seperti template TKA.
 func (m *Module) drawCard(pdf *fpdf.Fpdf, x, y float64, meta *examMeta,
-	profile *schoolProfile, c cardRow, role, qrName, photoName string) {
+	profile *schoolProfile, c cardRow, role, qrName, photoName string, tenantIDs ...string) {
 
 	pdf.SetDrawColor(0, 0, 0)
 	pdf.SetLineWidth(u(1))
@@ -173,7 +233,7 @@ func (m *Module) drawCard(pdf *fpdf.Fpdf, x, y float64, meta *examMeta,
 	// kotak foto 82×109
 	photoX, photoY := x+u(11), y+u(157)
 	photoW, photoH := u(82), u(109)
-	m.drawPhoto(pdf, photoX, photoY, photoW, photoH, photoName, c.PhotoURL)
+	m.drawPhoto(pdf, photoX, photoY, photoW, photoH, photoName, c.PhotoURL, tenantIDs...)
 
 	tx := x + u(102.78)
 	pdf.SetFont("Helvetica", "", pt(fontU))
@@ -192,8 +252,7 @@ func (m *Module) drawCard(pdf *fpdf.Fpdf, x, y float64, meta *examMeta,
 	}
 	text(pdf, tx, y+u(265), "NIP. "+nip)
 
-	payload := fmt.Sprintf("FLOWCBT|%s|%s|%s", meta.ExamCode, c.Number, c.StudentCode)
-	m.drawQR(pdf, x+u(322), y+u(205), u(60), qrName, payload)
+	m.drawQR(pdf, x+u(322), y+u(205), u(60), qrName, cardQRPayload(meta, c))
 }
 
 // placeDate — "Purbalingga, 22 November 2026" (tanggal cetak, zona waktu sekolah).
@@ -207,14 +266,28 @@ func placeDate(p *schoolProfile) string {
 	return pdfgenSafe(city) + ", " + now.Format("2") + " " + bulanID[now.Month()] + " " + now.Format("2006")
 }
 
-// drawPhoto — foto peserta 3×4 di dalam kotaknya (atau kotak kosong bila tidak ada).
-func (m *Module) drawPhoto(pdf *fpdf.Fpdf, x, y, w, h float64, name, url string) {
+const (
+	maxCardPhotoSourcePixels    = 4000000
+	maxCardPhotoSourceDimension = 4096
+	cardThumbnailWidth          = 246
+	cardThumbnailHeight         = 328
+)
+
+// drawPhoto — foto peserta 3×4; resource yang sudah terdaftar tidak dibaca ulang.
+func (m *Module) drawPhoto(pdf *fpdf.Fpdf, x, y, w, h float64, name, url string, tenantIDs ...string) {
 	pdf.SetDrawColor(0, 0, 0)
 	pdf.SetLineWidth(u(1))
-	if data, kind, ok := m.photoBytes(url); ok {
-		info := pdf.RegisterImageOptionsReader(name, fpdf.ImageOptions{ImageType: kind}, bytes.NewReader(data))
-		if info != nil && pdf.Error() == nil {
-			iw, ih := info.Width(), info.Height()
+	info := pdf.GetImageInfo(name)
+	kind := "PNG"
+	if info == nil {
+		if data, loadedKind, ok := m.photoBytes(url, tenantIDs...); ok {
+			kind = loadedKind
+			info = pdf.RegisterImageOptionsReader(name, fpdf.ImageOptions{ImageType: kind}, bytes.NewReader(data))
+		}
+	}
+	if info != nil && pdf.Error() == nil {
+		iw, ih := info.Width(), info.Height()
+		if iw > 0 && ih > 0 {
 			scale := w / iw
 			if h/ih < scale {
 				scale = h / ih
@@ -232,56 +305,148 @@ func (m *Module) drawPhoto(pdf *fpdf.Fpdf, x, y, w, h float64, name, url string)
 	pdf.SetTextColor(0, 0, 0)
 }
 
-// drawQR — kode QR berisi nomor peserta.
+// drawQR — encode hanya ketika hash payload belum terdaftar pada PDF ini.
 func (m *Module) drawQR(pdf *fpdf.Fpdf, x, y, size float64, name, payload string) {
-	png, err := qrcode.Encode(payload, qrcode.Medium, 256)
-	if err != nil {
-		return
+	info := pdf.GetImageInfo(name)
+	if info == nil {
+		encoded, err := qrcode.Encode(payload, qrcode.Medium, 256)
+		if err != nil {
+			return
+		}
+		info = pdf.RegisterImageOptionsReader(name, fpdf.ImageOptions{ImageType: "PNG"}, bytes.NewReader(encoded))
 	}
-	info := pdf.RegisterImageOptionsReader(name, fpdf.ImageOptions{ImageType: "PNG"}, bytes.NewReader(png))
 	if info == nil || pdf.Error() != nil {
 		return
 	}
 	pdf.ImageOptions(name, x, y, size, size, false, fpdf.ImageOptions{ImageType: "PNG"}, 0, "")
 }
 
-// photoBytes membaca foto siswa dari penyimpanan media lokal.
-// Hanya pola /api/v1/media/{tenant}/{file} untuk tenant ini (tanpa jaringan).
-func (m *Module) photoBytes(url string) ([]byte, string, bool) {
+// photoBytes membaca dan menormalisasi foto menjadi thumbnail PNG berbatas.
+// Optional tenantID mencegah photo_url lintas tenant pada data legacy.
+func (m *Module) photoBytes(url string, tenantIDs ...string) ([]byte, string, bool) {
+	if m.a == nil || m.a.Cfg == nil {
+		return nil, "", false
+	}
 	const prefix = "/api/v1/media/"
 	if !strings.HasPrefix(url, prefix) {
 		return nil, "", false
 	}
-	rest := strings.TrimPrefix(url, prefix)
-	parts := strings.Split(rest, "/")
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+	parts := strings.Split(strings.TrimPrefix(url, prefix), "/")
+	if len(parts) != 2 || !validCardPhotoSegment(parts[0]) || !validCardPhotoSegment(parts[1]) {
 		return nil, "", false
 	}
-	tenant, file := parts[0], parts[1]
-	if strings.Contains(file, "..") || strings.Contains(file, "\\") {
+	tenant, name := parts[0], parts[1]
+	if len(tenantIDs) > 0 && tenantIDs[0] != "" && tenant != tenantIDs[0] {
 		return nil, "", false
 	}
-	switch strings.ToLower(filepath.Ext(file)) {
+	switch strings.ToLower(filepath.Ext(name)) {
 	case ".png", ".jpg", ".jpeg", ".gif":
 	default:
 		return nil, "", false
 	}
-	path := filepath.Join(m.a.Cfg.UploadDir, tenant, file)
-	data, err := os.ReadFile(path)
+	file, err := openCardPhotoFile(m.a.Cfg.UploadDir, tenant, name)
 	if err != nil {
 		return nil, "", false
 	}
-	if _, _, err := image.DecodeConfig(bytes.NewReader(data)); err != nil {
+	defer file.Close()
+	maxBytes := m.a.Cfg.CardsMaxImageBytes
+	if maxBytes <= 0 || maxBytes > 20<<20 {
+		maxBytes = 5 << 20
+	}
+	stat, err := file.Stat()
+	if err != nil || stat.Size() > maxBytes {
 		return nil, "", false
 	}
-	kind := "PNG"
-	switch strings.ToLower(filepath.Ext(file)) {
-	case ".jpg", ".jpeg":
-		kind = "JPG"
-	case ".gif":
-		kind = "GIF"
+	data, err := io.ReadAll(io.LimitReader(file, maxBytes+1))
+	if err != nil || len(data) > int(maxBytes) || len(data) == 0 {
+		return nil, "", false
 	}
-	return data, kind, true
+	config, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil || !validCardPhotoDimensions(config.Width, config.Height) {
+		return nil, "", false
+	}
+	source, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil || !validCardPhotoDimensions(source.Bounds().Dx(), source.Bounds().Dy()) {
+		return nil, "", false
+	}
+	thumbnail := makeCardThumbnail(source)
+	var encoded bytes.Buffer
+	if err := png.Encode(&encoded, thumbnail); err != nil {
+		return nil, "", false
+	}
+	return encoded.Bytes(), "PNG", true
+}
+
+func validCardPhotoSegment(value string) bool {
+	if value == "" || value == "." || value == ".." || len(value) > 128 || strings.ContainsAny(value, "/\\\x00\r\n") {
+		return false
+	}
+	for _, r := range value {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func validCardPhotoDimensions(width, height int) bool {
+	if width <= 0 || height <= 0 || width > maxCardPhotoSourceDimension || height > maxCardPhotoSourceDimension {
+		return false
+	}
+	return int64(width)*int64(height) <= maxCardPhotoSourcePixels
+}
+
+func openCardPhotoFile(root, tenant, name string) (*os.File, error) {
+	if !validCardPhotoSegment(tenant) || !validCardPhotoSegment(name) {
+		return nil, os.ErrPermission
+	}
+	rootEval, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return nil, err
+	}
+	rootAbs, err := filepath.Abs(rootEval)
+	if err != nil {
+		return nil, err
+	}
+	tenantEval, err := filepath.EvalSymlinks(filepath.Join(rootAbs, tenant))
+	if err != nil {
+		return nil, err
+	}
+	rel, err := filepath.Rel(rootAbs, tenantEval)
+	if err != nil || rel != tenant {
+		return nil, os.ErrPermission
+	}
+	candidate := filepath.Join(tenantEval, name)
+	stat, err := os.Lstat(candidate)
+	if err != nil || !stat.Mode().IsRegular() || stat.Mode()&os.ModeSymlink != 0 {
+		return nil, os.ErrPermission
+	}
+	return os.Open(candidate)
+}
+
+// makeCardThumbnail memakai nearest-neighbor agar tidak menambah dependency;
+// ukurannya cukup untuk cetak kartu dan membatasi memori decode fpdf.
+func makeCardThumbnail(source image.Image) *image.RGBA {
+	bounds := source.Bounds()
+	sourceW, sourceH := bounds.Dx(), bounds.Dy()
+	if sourceW <= 0 || sourceH <= 0 {
+		return image.NewRGBA(image.Rect(0, 0, 1, 1))
+	}
+	scale := math.Min(float64(cardThumbnailWidth)/float64(sourceW), float64(cardThumbnailHeight)/float64(sourceH))
+	if scale > 1 {
+		scale = 1
+	}
+	width := int(math.Max(1, math.Floor(float64(sourceW)*scale)))
+	height := int(math.Max(1, math.Floor(float64(sourceH)*scale)))
+	thumbnail := image.NewRGBA(image.Rect(0, 0, width, height))
+	for y := 0; y < height; y++ {
+		sy := bounds.Min.Y + y*sourceH/height
+		for x := 0; x < width; x++ {
+			sx := bounds.Min.X + x*sourceW/width
+			thumbnail.Set(x, y, source.At(sx, sy))
+		}
+	}
+	return thumbnail
 }
 
 // ---------------- bantuan teks ----------------

@@ -9,13 +9,20 @@ import { send } from './rpc'
 import { toast } from '@/components/toast'
 import { ConfirmDialog, Modal } from '@/components/modal'
 import {
-  Callout, EmptyState, ErrorBox, PageHeader, Panel, ProgressBar, SearchBox,
+  Callout, EmptyState, ErrorBox, LoadMore, PageHeader, Panel, ProgressBar, SearchBox,
   SkeletonRows, SortHeader, TableToolbar, sortRowsBy, type SortDir,
 } from './ui'
 import { IconCheck, IconCopy, IconDownload, IconPlus, IconStudents, IconUpload, IconWarn } from '@/components/icons'
-import { asDict, asList, asDict as d, errCode, errMessage, GENDERS, qNext, qRows, qs, unwrap, unwrapList } from './types'
-import { apiUrl, uploadFile } from './files'
-import { getAccessToken } from '@/lib/api'
+import { asDict, asList, asDict as d, errCode, errMessage, GENDERS, qs, unwrap, unwrapList } from './types'
+import { downloadFile, uploadFile } from '@/lib/upload'
+import { useCursorPagination } from './useCursorPagination'
+import { useAuth } from '@/stores/auth'
+import {
+  clearStudentImportDraft, commitStudentImportAfterDraftSave, createStudentImportKey, getStudentImportStorage,
+  loadStudentImportDraft, parseStudentImportCommitResponse, saveStudentImportDraft,
+  type StudentImportCommitRow, type StudentImportLogin, type StudentImportPreview,
+  type StudentImportStep,
+} from './studentImportState'
 
 const PAGE = 25
 const EMPTY = { full_name: '', gender: 'L', class_id: '', nis: '', birth_place: '', birth_date: '', phone: '', parent_phone: '' }
@@ -41,7 +48,7 @@ function ImportSteps({ current }: { current: 'upload' | 'preview' | 'done' }) {
               aria-hidden
               className={`mono flex h-6 w-6 shrink-0 items-center justify-center rounded border text-[11px] font-bold ${
                 active
-                  ? 'border-primary bg-primary text-white'
+                  ? 'border-primary-bg bg-primary-bg text-primary-fg'
                   : done
                     ? 'border-success-line bg-success-soft text-success'
                     : 'border-border bg-canvas text-muted'
@@ -64,30 +71,34 @@ export default function Students() {
   const qc = useQueryClient()
   const nav = useNavigate()
   const [params, setParams] = useSearchParams()
+  const session = useAuth(state => state.session)
+  const importOwner = session?.kind === 'staff' && session.tenantId && session.userId
+    ? `${session.tenantId}:${session.userId}`
+    : ''
+  const importStorage = getStudentImportStorage()
+  const [initialImport] = useState(() => loadStudentImportDraft(importStorage, importOwner))
 
   const [classId, setClassId] = useState(params.get('class_id') ?? '')
   const [search, setSearch] = useState(params.get('q') ?? '')
   const [debounced, setDebounced] = useState(search)
-  const [cursor, setCursor] = useState<string | null>(null)
+  const [exportBusy, setExportBusy] = useState(false)
+  const [templateBusy, setTemplateBusy] = useState(false)
   const [editing, setEditing] = useState<null | ({ id?: string } & typeof EMPTY)>(null)
   const [deleting, setDeleting] = useState<{ id: string; name: string } | null>(null)
   const [resetting, setResetting] = useState<{ id: string; name: string } | null>(null)
   const [newPass, setNewPass] = useState<string | null>(null)
-  const [importOpen, setImportOpen] = useState(params.get('import') === '1')
+  const [importOpen, setImportOpen] = useState(params.get('import') === '1' || Boolean(initialImport))
   const [busy, setBusy] = useState(false)
 
   useEffect(() => {
     const t = window.setTimeout(() => setDebounced(search), 350)
     return () => window.clearTimeout(t)
   }, [search])
-  useEffect(() => { setCursor(null) }, [classId, debounced])
-
   const classes = useQuery({ queryKey: ['classes'], queryFn: async () => unwrapList(await api('/classes')) })
-  const list = useQuery({
-    queryKey: ['students', classId, debounced, cursor],
-    queryFn: async () => unwrapList(await api(`/students${qs({ class_id: classId || undefined, q: debounced || undefined, limit: PAGE, cursor: cursor || undefined })}`)),
-    placeholderData: prev => prev,
-  })
+  const list = useCursorPagination(
+    ['students', 'list', classId, debounced],
+    cursor => `/students${qs({ class_id: classId || undefined, q: debounced || undefined, limit: PAGE, cursor: cursor || undefined })}`,
+  )
 
   // ---- sort tabel (klik header: asc → desc → netral; hanya halaman aktif, directive §3A) ----
   type SortKey = 'name' | 'kelas'
@@ -102,15 +113,16 @@ export default function Students() {
 
   // ---- batch selection (checkbox per baris; hanya halaman aktif) ----
   const [selected, setSelected] = useState<Set<string>>(new Set())
-  const rows = qRows(list)
+  useEffect(() => { setSelected(new Set()) }, [classId, debounced])
+  const rows = list.rows
   const pageIds = rows.map(r => String(r.id ?? '')).filter(Boolean)
   const allSelected = pageIds.length > 0 && pageIds.every(id => selected.has(id))
   const headCheckRef = useRef<HTMLInputElement>(null)
   useEffect(() => {
     if (headCheckRef.current) headCheckRef.current.indeterminate = selected.size > 0 && !allSelected
   }, [selected, allSelected])
-  // seleksi terikat halaman aktif → kosongkan saat data halaman berganti (filter/cari/muat)
-  useEffect(() => { setSelected(new Set()) }, [list.data])
+  // Seleksi dipertahankan saat halaman berikutnya ditambahkan; filter/pencarian
+  // mengosongkannya agar aksi massal tidak mengenai konteks data yang berbeda.
 
   function toggleRow(id: string) {
     setSelected(prev => {
@@ -184,14 +196,50 @@ export default function Students() {
 
   // ---------- import wizard ----------
   const fileRef = useRef<HTMLInputElement>(null)
-  const [step, setStep] = useState<'upload' | 'preview' | 'done'>('upload')
-  const [preview, setPreview] = useState<{ rows: Record<string, any>[]; summary?: Record<string, any> } | null>(null)
-  const [createdLogins, setCreatedLogins] = useState<{ username: string; temp_pass: string }[]>([])
+  const [step, setStep] = useState<StudentImportStep>(initialImport?.step ?? 'upload')
+  const [preview, setPreview] = useState<StudentImportPreview | null>(initialImport?.preview ?? null)
+  const [createdLogins, setCreatedLogins] = useState<StudentImportLogin[]>(initialImport?.createdLogins ?? [])
+  const [importCounts, setImportCounts] = useState({ created: initialImport?.created ?? 0, skipped: initialImport?.skipped ?? 0 })
+  const [commitRows, setCommitRows] = useState<StudentImportCommitRow[] | null>(initialImport?.commitRows ?? null)
+  const [importKey, setImportKey] = useState(initialImport?.key ?? '')
+  const [importStorageWarning, setImportStorageWarning] = useState(false)
   const [quotaExceeded, setQuotaExceeded] = useState(false)
+  const importLock = useRef(false)
+
+  // Simpan key, payload persis, dan kartu login per tenant+user sampai selesai/dibatalkan.
+  useEffect(() => {
+    if (!importOwner || !importKey || !preview || step === 'upload') return
+    const saved = saveStudentImportDraft(importStorage, importOwner, {
+      key: importKey,
+      step,
+      preview,
+      commitRows,
+      createdLogins,
+      created: importCounts.created,
+      skipped: importCounts.skipped,
+    })
+    setImportStorageWarning(!saved)
+  }, [commitRows, createdLogins, importCounts, importKey, importOwner, importStorage, preview, step])
+
+  const importPending = Boolean(importKey && preview && (step === 'preview' || importStorageWarning))
+  useEffect(() => {
+    if (!importPending) return
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault()
+      event.returnValue = step === 'done'
+        ? 'Kartu login belum tersimpan permanen. Salin dan bagikan sekarang sebelum meninggalkan tab.'
+        : importStorageWarning
+          ? 'Import belum dikonfirmasi dan draft tidak dapat disimpan. Jangan meninggalkan tab sebelum respons lengkap diterima.'
+          : 'Import belum dikonfirmasi. Key tersimpan di tab ini agar retry dapat memakai key yang sama.'
+      return event.returnValue
+    }
+    window.addEventListener('beforeunload', onBeforeUnload)
+    return () => window.removeEventListener('beforeunload', onBeforeUnload)
+  }, [importPending, importStorageWarning, step])
 
   const rowProblem = (r: Record<string, any>): string => {
     if (Array.isArray(r.errors) && r.errors.length) return r.errors.map((e: any) => (typeof e === 'string' ? e : String(e?.message ?? ''))).join('; ')
-    if (r.valid === false) return String(r.message ?? r.error_message ?? 'Baris tidak valid')
+    if (r.valid === false || r.ok === false) return String(r.message ?? r.error_message ?? 'Baris tidak valid')
     if (!String(r.full_name ?? r.name ?? '').trim()) return 'Nama kosong'
     const g = String(r.gender ?? '').trim().toUpperCase()
     if (g !== 'L' && g !== 'P') return 'Jenis kelamin harus L atau P'
@@ -204,9 +252,14 @@ export default function Students() {
     if (!f) return
     setBusy(true)
     try {
-      const res = await uploadFile('/students/import/preview', f)
+      const res = await uploadFile('/students/import/preview', f, undefined, 'staff')
       const d = asDict(res.data ?? res)
       setPreview({ rows: asList(d.rows ?? d.data ?? d), summary: asDict(d.summary) })
+      setImportKey(createStudentImportKey())
+      setCommitRows(null)
+      setCreatedLogins([])
+      setImportCounts({ created: 0, skipped: 0 })
+      setQuotaExceeded(false)
       setStep('preview')
     } catch (err) {
       if (errCode(err) === 'QUOTA_EXCEEDED') setQuotaExceeded(true)
@@ -217,32 +270,100 @@ export default function Students() {
   }
 
   async function commitImport() {
-    if (!preview) return
+    if (!preview || importLock.current) return
+    // Setelah percobaan pertama, jangan hitung ulang payload: request_hash retry harus sama.
+    const validRows = commitRows ?? preview.rows.filter(row => !rowProblem(row)).map(row => ({
+      name: String(row.name ?? row.full_name ?? '').trim(),
+      gender: String(row.gender ?? '').trim().toUpperCase(),
+      class_name: String(row.class_name ?? row.class_id ?? '').trim(),
+      nis: String(row.nis ?? '').trim(),
+    }))
+    if (validRows.length === 0) { toast('Tidak ada baris valid untuk diimpor', 'error'); return }
+    let key = importKey
+    if (!key) {
+      try { key = createStudentImportKey() } catch (err) {
+        toast(errMessage(err), 'error')
+        return
+      }
+    }
+    if (!importKey) setImportKey(key)
+    setCommitRows(validRows)
+    importLock.current = true
     setBusy(true)
+    let result: ReturnType<typeof parseStudentImportCommitResponse> | null = null
     try {
-      const res = unwrap(await send('/students/import/commit', { rows: preview.rows }, 'POST'))
-      const dd = asDict(res)
-      const logins = asList(dd.logins ?? dd.accounts ?? dd.created ?? [])
-        .map(r => asDict(r))
-        .map(r => ({
-          username: String(r.username ?? r.student_code ?? '—'),
-          temp_pass: String(r.temp_password ?? r.temp_pass ?? r.password ?? '—'),
-        }))
-      setCreatedLogins(logins)
-      setStep('done')
-      toast(`${dd.created_count ?? preview.rows.length} siswa diimport`, 'success')
-      refresh()
+      const gate = await commitStudentImportAfterDraftSave(importStorage, importOwner, {
+        key,
+        step: 'preview',
+        preview,
+        commitRows: validRows,
+        createdLogins,
+        created: importCounts.created,
+        skipped: importCounts.skipped,
+      }, async () => await api('/students/import/commit', {
+        method: 'POST',
+        body: { rows: validRows },
+        headers: { 'Idempotency-Key': key },
+        timeoutMs: 60_000,
+      }))
+      if (!gate.saved) {
+        setImportStorageWarning(true)
+        setStep('preview')
+        toast('Data import belum siap dikirim, jadi pengiriman dibatalkan sebelum mencapai server. Jangan unggah file baru; muat ulang halaman lalu coba kirim ulang data yang sama.', 'error', { duration: 0 })
+        return
+      }
+      setImportStorageWarning(false)
+      result = parseStudentImportCommitResponse(gate.value)
     } catch (err) {
+      // Key, preview, commitRows, dan logins lama sengaja dipertahankan untuk replay.
+      setStep('preview')
       if (errCode(err) === 'QUOTA_EXCEEDED') setQuotaExceeded(true)
       toast(errMessage(err), 'error')
     } finally {
+      importLock.current = false
       setBusy(false)
     }
+    if (!result) return
+    const doneSaved = saveStudentImportDraft(importStorage, importOwner, {
+      key,
+      step: 'done',
+      preview,
+      commitRows: validRows,
+      createdLogins: result.logins,
+      created: result.created,
+      skipped: result.skipped,
+    })
+    setImportStorageWarning(!doneSaved)
+    setCreatedLogins(result.logins)
+    setImportCounts({ created: result.created, skipped: result.skipped })
+    setStep('done')
+    if (doneSaved) toast(`${result.created} siswa diimpor${result.skipped > 0 ? `, ${result.skipped} dilewati` : ''}`, 'success')
+    else toast('Data siswa sudah masuk, tetapi kartu login belum tersimpan dengan aman di tab ini. Salin dan bagikan sekarang; jangan ulangi import.', 'warn', { duration: 0 })
+    refresh()
+  }
+
+  function resetImport() {
+    if (importLock.current) return
+    clearStudentImportDraft(importStorage, importOwner)
+    setStep('upload')
+    setPreview(null)
+    setCreatedLogins([])
+    setImportCounts({ created: 0, skipped: 0 })
+    setCommitRows(null)
+    setImportKey('')
+    setImportStorageWarning(false)
+    setQuotaExceeded(false)
   }
 
   function closeImport() {
+    if (importLock.current) return
+    // Menutup modal bukan pembatalan: draft tetap dapat dilanjutkan setelah reload.
     setImportOpen(false)
-    setStep('upload'); setPreview(null); setCreatedLogins([]); setQuotaExceeded(false)
+  }
+
+  function finishImport() {
+    resetImport()
+    setImportOpen(false)
   }
 
   // ---------- CRUD ----------
@@ -269,7 +390,8 @@ export default function Students() {
   async function save(e: FormEvent) {
     e.preventDefault()
     if (!editing) return
-    if (!editing.full_name.trim()) { toast('Nama siswa wajib diisi', 'error'); return }
+    if (editing.full_name.trim().length < 2) { toast('Nama siswa minimal 2 karakter', 'error'); return }
+    if (!editing.id && !editing.class_id) { toast('Pilih kelas untuk siswa baru', 'error'); return }
     setBusy(true)
     const body: Record<string, unknown> = {
       name: editing.full_name.trim(),
@@ -278,7 +400,7 @@ export default function Students() {
       phone: editing.phone.trim(),
       parent_phone: editing.parent_phone.trim(),
     }
-    if (editing.class_id) body.class_id = editing.class_id
+    if (editing.id || editing.class_id) body.class_id = editing.class_id
     if (editing.nis.trim()) body.nis = editing.nis.trim()
     // tanggal harus YYYY-MM-DD; kosong = hapus
     if (/^\d{4}-\d{2}-\d{2}$/.test(editing.birth_date)) body.birth_date = editing.birth_date
@@ -340,9 +462,37 @@ export default function Students() {
     }
   }
 
+  async function exportStudents() {
+    setExportBusy(true)
+    try {
+      await downloadFile(
+        `/students/export${qs({ class_id: classId || undefined, q: debounced || undefined, format: 'xlsx' })}`,
+        'siswa.xlsx',
+      )
+      toast('Data siswa berhasil diunduh', 'success')
+    } catch (err) {
+      toast(errMessage(err), 'error')
+    } finally {
+      setExportBusy(false)
+    }
+  }
+
+  async function downloadTemplate() {
+    setTemplateBusy(true)
+    try {
+      await downloadFile('/students/import/template', 'template_import_siswa.xlsx')
+      toast('Template import berhasil diunduh', 'success')
+    } catch (err) {
+      toast(errMessage(err), 'error')
+    } finally {
+      setTemplateBusy(false)
+    }
+  }
+
   const classOptions = classes.isError ? [] : classes.data ? classes.data.rows : []
   const validCount = preview ? preview.rows.filter(r => !rowProblem(d(r))).length : 0
   const problemCount = preview ? preview.rows.filter(r => !!rowProblem(d(r))).length : 0
+  const commitCount = commitRows?.length ?? validCount
 
   const shown = sort
     ? sortRowsBy(rows, r => (sort.key === 'name' ? (r.full_name ?? r.name) : r.class_name), sort.dir)
@@ -357,18 +507,17 @@ export default function Students() {
         icon={<IconStudents size={18} />}
         action={
           <>
-            <a
+            <button
+              type="button"
               className="btn-ghost btn-sm"
-              href={apiUrl(`/students/export${qs({ class_id: classId || undefined, format: 'xlsx' })}`)}
-              onClick={e => { if (!getAccessToken()) { e.preventDefault(); toast('Harus masuk dulu untuk export', 'error') } }}
-              target="_blank"
-              rel="noopener"
-              title="Unduh .xlsx"
+              onClick={() => void exportStudents()}
+              disabled={exportBusy}
+              title="Unduh data siswa sesuai filter dalam format .xlsx"
             >
-              <IconDownload size={14} /> XLSX
-            </a>
+              <IconDownload size={14} /> {exportBusy ? 'Mengunduh…' : 'XLSX'}
+            </button>
             <button type="button" className="btn-ghost btn-sm" onClick={() => setImportOpen(true)}>
-              <IconUpload size={14} /> Import
+              <IconUpload size={14} /> {importKey ? (step === 'done' ? 'Kartu login' : 'Lanjutkan import') : 'Import'}
             </button>
             <button type="button" className="btn-primary btn-sm" onClick={() => setEditing({ ...EMPTY })}>
               <IconPlus size={14} /> Siswa
@@ -390,18 +539,14 @@ export default function Students() {
         title="Daftar siswa"
         icon={<IconStudents size={15} />}
         flush
-        footer={
-          qNext(list) ? (
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs text-muted">
-                Menampilkan <span className="mono font-semibold text-text">{rows.length}</span> siswa pada halaman ini
-              </span>
-              <button type="button" className="btn-ghost" onClick={() => setCursor(qNext(list))}>
-                Muat lebih banyak
-              </button>
-            </div>
-          ) : undefined
-        }
+        footer={list.next ? (
+          <LoadMore
+            count={rows.length}
+            label="siswa"
+            busy={list.isFetchingNextPage}
+            onClick={() => void list.fetchNextPage()}
+          />
+        ) : undefined}
       >
         <div className="border-b border-border p-3">
           <TableToolbar count={rows.length} label="siswa">
@@ -450,7 +595,7 @@ export default function Students() {
           <div className="p-3">
             <SkeletonRows rows={4} cols={5} />
           </div>
-        ) : list.isError ? (
+        ) : list.isError && rows.length === 0 ? (
           <div className="p-3">
             <ErrorBox error={list.error} onRetry={() => void list.refetch()} />
           </div>
@@ -467,7 +612,7 @@ export default function Students() {
                     <input
                       ref={headCheckRef}
                       type="checkbox"
-                      aria-label="Pilih semua siswa di halaman ini"
+                      aria-label="Pilih semua siswa yang dimuat"
                       checked={allSelected}
                       onChange={toggleAllRows}
                     />
@@ -542,6 +687,11 @@ export default function Students() {
             </table>
           </div>
         )}
+        {list.isError && rows.length > 0 && (
+          <div className="border-t border-border p-3">
+            <ErrorBox error={list.error} onRetry={() => void list.refetch()} />
+          </div>
+        )}
       </Panel>
 
       {/* modal tambah/edit siswa */}
@@ -586,6 +736,7 @@ export default function Students() {
               <select
                 id="st-cls"
                 className="input"
+                required={!editing?.id}
                 value={editing?.class_id ?? ''}
                 onChange={e => setEditing(f => (f ? { ...f, class_id: e.target.value } : f))}
               >
@@ -666,14 +817,21 @@ export default function Students() {
         footer={step === 'preview'
           ? (
             <>
-              <button type="button" className="btn-ghost" onClick={() => { setStep('upload'); setPreview(null) }} disabled={busy}>Kembali</button>
-              <button type="button" className="btn-primary" onClick={commitImport} disabled={busy || !preview}>
-                {busy ? 'Mengimport…' : `Import ${validCount} siswa`}
+              <button type="button" className="btn-ghost" onClick={resetImport} disabled={busy}>Kembali</button>
+              <button type="button" className="btn-primary" onClick={commitImport} disabled={busy || !preview || commitCount === 0}>
+                {busy ? 'Mengimpor…' : `${commitRows ? 'Kirim ulang' : 'Import'} ${commitCount} siswa`}
               </button>
             </>
           )
-          : step === 'done' ? <button type="button" className="btn-primary" onClick={closeImport}>Selesai</button> : undefined}
+          : step === 'done' ? <button type="button" className="btn-primary" onClick={finishImport}>Selesai</button> : undefined}
       >
+        {importStorageWarning && (
+          <Callout tone="warn" title="Data sementara tidak dapat disimpan">
+            <p>{step === 'done'
+              ? 'Browser memblokir atau kehabisan ruang penyimpanan. Kartu login tidak dapat ditampilkan lagi setelah halaman dimuat ulang; salin dan bagikan sekarang.'
+              : 'Browser memblokir atau kehabisan ruang penyimpanan. Jangan memuat ulang atau menutup tab sebelum pengiriman ulang berhasil dan kartu login diterima lengkap.'}</p>
+          </Callout>
+        )}
         <ImportSteps current={step} />
 
         {step === 'upload' && (
@@ -681,15 +839,14 @@ export default function Students() {
             <p className="text-sm text-muted">
               Unduh template (.xlsx), isi kolom <b className="text-text">Nama, Jenis Kelamin, Kelas</b> (+ NIS opsional), lalu unggah di sini.
             </p>
-            <a
+            <button
+              type="button"
               className="btn-ghost btn-block"
-              href={apiUrl('/students/export?format=xlsx')}
-              onClick={e => { if (!getAccessToken()) { e.preventDefault(); toast('Harus masuk dulu untuk mengunduh', 'error') } }}
-              target="_blank"
-              rel="noopener"
+              onClick={() => void downloadTemplate()}
+              disabled={templateBusy || busy}
             >
-              <IconDownload size={16} /> Unduh template (.xlsx)
-            </a>
+              <IconDownload size={16} /> {templateBusy ? 'Mengunduh template…' : 'Unduh template (.xlsx)'}
+            </button>
             <div>
               <label className="label" htmlFor="imp-file">File daftar siswa</label>
               <input
@@ -745,13 +902,24 @@ export default function Students() {
                 </table>
               </div>
             </div>
-            <p className="hint">Kelas yang belum ada akan dibuat otomatis. Baris error merah tidak diimport.</p>
+            <p className="hint">Kelas yang belum ada akan dibuat otomatis. Baris error merah tidak diimpor.</p>
+            {commitRows && (
+              <p className="hint" role="status">
+                Data {commitRows.length} baris sudah tersimpan dan aman untuk dikirim ulang. Jangan unggah file baru setelah waktu habis; sistem akan mencegah data ganda saat pengiriman diulang.
+              </p>
+            )}
           </div>
         )}
 
         {step === 'done' && (
           <div className="space-y-3">
-            <p className="text-sm">Username &amp; password awal dibuat otomatis — salin &amp; bagikan ke siswa:</p>
+            {importCounts.created === 0 ? (
+              <p className="text-sm" role="status">
+                Tidak ada siswa baru yang dibuat{importCounts.skipped > 0 ? `; ${importCounts.skipped} baris dilewati` : ''}.
+              </p>
+            ) : (
+              <p className="text-sm">Username &amp; password awal untuk {importCounts.created} siswa dibuat otomatis — salin &amp; bagikan ke siswa:</p>
+            )}
             <div className="space-y-1.5">
               {createdLogins.map((l, i) => (
                 <div key={i} className="flex items-center gap-2 rounded-md border border-border bg-canvas px-2.5 py-2">
@@ -777,6 +945,9 @@ export default function Students() {
               >
                 <IconCopy size={14} /> Salin semua
               </button>
+            )}
+            {createdLogins.length > 0 && (
+              <p className="hint">Kartu login tetap tersedia di tab ini sampai Anda menekan “Selesai”. Bagikan lewat kanal aman.</p>
             )}
           </div>
         )}
@@ -860,7 +1031,7 @@ export default function Students() {
         title={`Hapus ${selected.size} siswa?`}
         message={busy && delProg.total > 0
           ? `Menghapus… ${delProg.done}/${delProg.total}${delProg.fail > 0 ? ` · ${delProg.fail} gagal` : ''}`
-          : `Hapus ${selected.size} siswa yang dipilih pada halaman ini? Riwayat nilai mereka tetap tersimpan.`}
+          : `Hapus ${selected.size} siswa yang dipilih? Riwayat nilai mereka tetap tersimpan.`}
         danger
         busy={busy}
         confirmLabel="Ya, hapus terpilih"

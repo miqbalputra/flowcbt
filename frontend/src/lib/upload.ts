@@ -1,48 +1,44 @@
-// Upload FormData & download blob — api() di lib/api.ts hanya meng-cover body JSON,
-// jadi dua helper kecil ini memakai token yang sama dari lib/api (satu-satunya pengecualian fetch manual).
-import { getAccessToken } from '@/lib/api'
-import type { ApiError } from '@/lib/api'
+// Upload/download memakai core authenticated request yang sama dengan rich media.
+import {
+  apiUrl,
+  authenticatedBlob,
+  authenticatedJson,
+  ObjectUrlRegistry,
+} from './authenticatedBlob'
+import type { AuthScope } from './api'
 
-const BASE = import.meta.env.VITE_API_URL || '/api/v1'
+export { apiUrl }
 
-export const apiUrl = (path: string) => `${BASE}${path}`
+/** POST FormData; scope default staff hanya untuk kompatibilitas caller guru lama. */
+export async function uploadFile(
+  path: string,
+  file: File,
+  fields?: Record<string, string>,
+  scope: AuthScope = 'staff',
+): Promise<Record<string, any>> {
+  const body = new FormData()
+  body.append('file', file)
+  if (fields) for (const [key, value] of Object.entries(fields)) body.append(key, value)
+  return authenticatedJson<Record<string, any>>(path, scope, { method: 'POST', body })
+}
 
-async function throwErr(res: Response): Promise<never> {
-  let err: ApiError = { status: res.status, code: 'ERROR', message: `Kesalahan ${res.status}` }
+/** Unduh blob ber-Authorization dan revoke object URL setelah click diproses. */
+export async function downloadFile(
+  path: string,
+  filename: string,
+  scope: AuthScope = 'staff',
+): Promise<void> {
+  const blob = await authenticatedBlob(path, scope)
+  const urls = new ObjectUrlRegistry()
+  const url = urls.open(blob)
+  const anchor = document.createElement('a')
   try {
-    const j = await res.json()
-    err = { status: res.status, code: j.code || 'ERROR', message: j.message || `Kesalahan ${res.status}` }
-  } catch { /* body bukan JSON — pakai pesan generik */ }
-  throw err
-}
-
-/** POST FormData (import siswa/soal, upload media) — fields opsional untuk form tambahan */
-export async function uploadFile(path: string, file: File, fields?: Record<string, string>): Promise<Record<string, any>> {
-  const fd = new FormData()
-  fd.append('file', file)
-  if (fields) for (const [k, v] of Object.entries(fields)) fd.append(k, v)
-  const res = await fetch(apiUrl(path), {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${getAccessToken()}` },
-    body: fd,
-  })
-  if (!res.ok) await throwErr(res)
-  return res.json()
-}
-
-/** unduh file (xlsx/csv) dengan Authorization header */
-export async function downloadFile(path: string, filename: string): Promise<void> {
-  const res = await fetch(apiUrl(path), {
-    headers: { Authorization: `Bearer ${getAccessToken()}` },
-  })
-  if (!res.ok) await throwErr(res)
-  const blob = await res.blob()
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = filename
-  document.body.appendChild(a)
-  a.click()
-  a.remove()
-  URL.revokeObjectURL(url)
+    anchor.href = url
+    anchor.download = filename
+    document.body.appendChild(anchor)
+    anchor.click()
+  } finally {
+    anchor.remove()
+    setTimeout(() => urls.clear(), 0)
+  }
 }

@@ -1,91 +1,32 @@
-// IndexedDB "flowcbt" — penyimpanan lokal Area Siswa (FR-7.3/7.6/7.8).
-// Stores:
-//  - attempts: {attempt_id, package, meta}                  (pra-muat & pemulihan)
-//  - answers : riwayat jawaban terkini per (attempt,soal)
-//  - queue   : antrean event sinkron (answer/flag/violation/submit)
-//  - photos  : snapshot kamera menunggu dikirim (base64)
+// IndexedDB Area Siswa — offline-first dan terpartition per akun.
+//
+// Setiap akun memakai database sendiri. Database "flowcbt" lama hanya dipakai
+// ketika belum ada identitas akun (migrasi/backward compatibility); login
+// siswa selalu membersihkan legacy DB sebelum membuat sesi baru. Dengan begitu
+// attempt, jawaban, antrean, dan foto akun A tidak dapat dibaca oleh akun B.
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb'
-import type { AttemptRecord, AnswerRecord } from './types'
+import { getLegacyStudentAccountId, getStudentAccountId } from '@/lib/api'
+import { findCoalescibleEvent, isFinalAttemptStatus } from './lib/offline-utils'
+import {
+  claimQueueRow, canApplyQueueReceipt, releaseQueueClaim, sameQueueVersion,
+  QUEUE_CLAIM_LEASE_MS,
+} from './lib/queue-utils'
+import {
+  deterministicSubmitEventId, directSubmitIdentityIssue, isDirectSubmitTransport, mergeAttemptRecord,
+} from './lib/remediation-utils'
+import {
+  planMediaCacheEviction, studentMediaCacheKey, STUDENT_MEDIA_LIMITS,
+} from './lib/media-cache-utils'
+import type {
+  AttemptRecord, AnswerRecord, StoredSubmitEnvelope, SubmitTransport,
+} from './types'
 
-interface FlowDB extends DBSchema {
-  attempts: { key: string; value: AttemptRecord }
-  answers: {
-    key: [string, string]
-    value: AnswerRecord
-    indexes: { by_attempt: string }
-  }
-  queue: { key: string; value: QueueRow; indexes: { by_attempt: string } }
-  photos: { key: string; value: { id: string; attempt_id: string; data_url: string; taken_at: number } }
-  meta: { key: string; value: unknown }
+export interface PhotoRow {
+  id: string
+  attempt_id: string
+  data_url: string
+  taken_at: number
 }
-
-const DB_NAME = 'flowcbt'
-let dbp: Promise<IDBPDatabase<FlowDB>> | null = null
-
-export function openDb(): Promise<IDBPDatabase<FlowDB>> {
-  if (!dbp) {
-    // v2: index queue.by_attempt — di v1 index ini terlewat dibuat sehingga
-    // getQueueFor() gagal ("index not found") dan sync jawaban tak pernah jalan.
-    dbp = openDB<FlowDB>(DB_NAME, 2, {
-      upgrade(db, _oldV, _newV, tx) {
-        if (!db.objectStoreNames.contains('attempts')) db.createObjectStore('attempts', { keyPath: 'attempt_id' })
-        if (!db.objectStoreNames.contains('answers')) {
-          const s = db.createObjectStore('answers', { keyPath: ['attempt_id', 'question_id'] })
-          s.createIndex('by_attempt', 'attempt_id')
-        }
-        if (!db.objectStoreNames.contains('queue')) db.createObjectStore('queue', { keyPath: 'client_event_id' })
-        if (!db.objectStoreNames.contains('photos')) db.createObjectStore('photos', { keyPath: 'id' })
-        if (!db.objectStoreNames.contains('meta')) db.createObjectStore('meta')
-        // migrasi v1 → v2 (idempoten bila sudah ada)
-        const q = tx.objectStore('queue') as unknown as IDBObjectStore
-        try {
-          q.createIndex('by_attempt', 'attempt_id')
-        } catch {
-          /* index sudah ada (DB baru) — abaikan */
-        }
-      },
-    }).catch(err => {
-      dbp = null
-      throw err
-    })
-  }
-  return dbp
-}
-
-/* ---------- attempts (pra-muat & pemulihan FR-7.8) ---------- */
-
-export async function saveAttempt(rec: AttemptRecord): Promise<void> {
-  // await: kegagalan IDB harus terasa di pemanggil (sebelumnya fire-and-forget
-  // sehingga attempt_id invalid lolos senyap → navigasi ke /s/attempt/undefined).
-  await (await openDb()).put('attempts', rec)
-}
-
-export async function getAttempt(id: string): Promise<AttemptRecord | undefined> {
-  return (await openDb()).get('attempts', id)
-}
-
-/* ---------- answers (jawaban terkini, overlay dirty) ---------- */
-
-export async function putAnswer(rec: AnswerRecord): Promise<void> {
-  await (await openDb()).put('answers', rec)
-}
-
-export async function getAnswers(attemptId: string): Promise<AnswerRecord[]> {
-  const db = await openDb()
-  return db.getAllFromIndex('answers', 'by_attempt', attemptId)
-}
-
-export async function clearAnswers(attemptId: string): Promise<void> {
-  const db = await openDb()
-  const tx = db.transaction('answers', 'readwrite')
-  let cur = await tx.store.index('by_attempt').openCursor(attemptId)
-  while (cur) {
-    await cur.delete()
-    cur = await cur.continue()
-  }
-}
-
-/* ---------- queue event sinkron ---------- */
 
 export interface QueueRow {
   client_event_id: string
@@ -96,120 +37,1157 @@ export interface QueueRow {
   client_ts: number
   seq: number
   dirty?: boolean
+  /** Rejected rows stay visible and are never sent again automatically. */
+  dead_letter?: boolean
+  reject_reason?: string
+  rejected_at?: number
+  /** Set before the first network attempt; never coalesce this row afterward. */
+  send_attempted?: boolean
+  writer_id?: string
+  claim_id?: string
+  claim_expires_at?: number
+  resolved_at?: number
+  resolution?: string
 }
 
-export async function enqueue(q: QueueRow): Promise<void> {
-  await (await openDb()).put('queue', q)
+export interface DeadLetterRow extends QueueRow {
+  dead_letter: true
+  reject_reason: string
+  rejected_at: number
+}
+
+export interface StudentMediaCacheRow {
+  /** JSON [account_id, path, mime], generated by studentMediaCacheKey. */
+  key: string
+  account_id: string
+  path: string
+  mime: string
+  blob: Blob
+  size: number
+  created_at: number
+  last_accessed: number
+}
+
+interface FlowDB extends DBSchema {
+  attempts: { key: string; value: AttemptRecord }
+  answers: {
+    key: [string, string]
+    value: AnswerRecord
+    indexes: { by_attempt: string }
+  }
+  queue: { key: string; value: QueueRow; indexes: { by_attempt: string } }
+  photos: { key: string; value: PhotoRow }
+  deadLetters: { key: string; value: DeadLetterRow; indexes: { by_attempt: string } }
+  meta: { key: string; value: unknown }
+  mediaCache: {
+    key: string
+    value: StudentMediaCacheRow
+    indexes: { by_path: string; by_account: string }
+  }
+}
+
+const LEGACY_DB_NAME = 'flowcbt'
+const DB_VERSION = 4
+const connections = new Map<string, Promise<IDBPDatabase<FlowDB>>>()
+
+function accountPart(accountId: string): string {
+  // UUIDs remain readable; the small hash also makes arbitrary legacy IDs
+  // safe and reduces the chance of collisions after character sanitizing.
+  let hash = 2166136261
+  for (let i = 0; i < accountId.length; i++) {
+    hash ^= accountId.charCodeAt(i)
+    hash = Math.imul(hash, 16777619)
+  }
+  const readable = encodeURIComponent(accountId).replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 80)
+  return `${readable || 'account'}-${(hash >>> 0).toString(36)}`
+}
+
+export function studentDbName(accountId = getStudentAccountId()): string {
+  return accountId ? `flowcbt-student-${accountPart(accountId)}` : LEGACY_DB_NAME
+}
+
+function ensureIndex(store: any, name: string, keyPath: string): void {
+  if (!store.indexNames.contains(name)) store.createIndex(name, keyPath)
+}
+
+function upgrade(db: IDBPDatabase<FlowDB>, tx: any): void {
+  if (!db.objectStoreNames.contains('attempts')) db.createObjectStore('attempts', { keyPath: 'attempt_id' })
+  if (!db.objectStoreNames.contains('answers')) {
+    const store = db.createObjectStore('answers', { keyPath: ['attempt_id', 'question_id'] })
+    ensureIndex(store, 'by_attempt', 'attempt_id')
+  }
+  if (!db.objectStoreNames.contains('queue')) db.createObjectStore('queue', { keyPath: 'client_event_id' })
+  if (!db.objectStoreNames.contains('photos')) db.createObjectStore('photos', { keyPath: 'id' })
+  if (!db.objectStoreNames.contains('deadLetters')) {
+    const store = db.createObjectStore('deadLetters', { keyPath: 'client_event_id' })
+    ensureIndex(store, 'by_attempt', 'attempt_id')
+  }
+  if (!db.objectStoreNames.contains('meta')) db.createObjectStore('meta')
+  if (!db.objectStoreNames.contains('mediaCache')) {
+    db.createObjectStore('mediaCache', { keyPath: 'key' })
+  }
+
+  // Migrations are idempotent and also repair v1 databases where indexes were
+  // accidentally omitted. `tx` is used instead of db.createObjectStore for
+  // existing stores during an upgrade.
+  const answerStore = tx.objectStore('answers')
+  ensureIndex(answerStore, 'by_attempt', 'attempt_id')
+  const queueStore = tx.objectStore('queue')
+  ensureIndex(queueStore, 'by_attempt', 'attempt_id')
+  const deadStore = tx.objectStore('deadLetters')
+  ensureIndex(deadStore, 'by_attempt', 'attempt_id')
+  const mediaStore = tx.objectStore('mediaCache')
+  ensureIndex(mediaStore, 'by_path', 'path')
+  ensureIndex(mediaStore, 'by_account', 'account_id')
+}
+
+function openRaw(name: string): Promise<IDBPDatabase<FlowDB>> {
+  return openDB<FlowDB>(name, DB_VERSION, {
+    upgrade(db, _oldV, _newV, tx) { upgrade(db, tx) },
+  })
+}
+
+function trackLegacyOpen(): Promise<IDBPDatabase<FlowDB>> {
+  const existing = connections.get(LEGACY_DB_NAME)
+  if (existing) return existing
+  const promise = openRaw(LEGACY_DB_NAME).catch(err => {
+    if (connections.get(LEGACY_DB_NAME) === promise) connections.delete(LEGACY_DB_NAME)
+    throw err
+  })
+  connections.set(LEGACY_DB_NAME, promise)
+  return promise
+}
+
+export function openDb(): Promise<IDBPDatabase<FlowDB>> {
+  const name = studentDbName()
+  const accountId = getStudentAccountId()
+  const existing = connections.get(name)
+  if (existing) return existing
+  const promise = (async () => {
+    const db = await openRaw(name)
+    if (name !== LEGACY_DB_NAME && accountId && getLegacyStudentAccountId() === accountId) {
+      await migrateLegacyAccount(accountId, db)
+    }
+    return db
+  })().catch(err => {
+    if (connections.get(name) === promise) connections.delete(name)
+    throw err
+  })
+  connections.set(name, promise)
+  return promise
+}
+
+/** One-time, ownership-checked migration from the pre-partition database.
+ * Existing target rows win; sequence counters advance to the maximum so new
+ * events cannot reuse a seq from the legacy queue. */
+async function migrateLegacyAccount(accountId: string, target: IDBPDatabase<FlowDB>): Promise<void> {
+  const marker = `legacy-migrated:${accountId}`
+  if (await target.get('meta', marker)) return
+  if (getLegacyStudentAccountId() !== accountId) return
+  const legacy = await trackLegacyOpen()
+  const [attempts, answers, queue, photos, deadLetters, metaValues, metaKeys] = await Promise.all([
+    legacy.getAll('attempts'), legacy.getAll('answers'), legacy.getAll('queue'),
+    legacy.getAll('photos'), legacy.getAll('deadLetters'),
+    legacy.getAll('meta'), legacy.getAllKeys('meta'),
+  ])
+  const tx = target.transaction(['attempts', 'answers', 'queue', 'photos', 'deadLetters', 'meta'], 'readwrite')
+  for (const row of attempts) {
+    if (!await tx.objectStore('attempts').get(row.attempt_id)) await tx.objectStore('attempts').put(row)
+  }
+  for (const row of answers) {
+    const key: [string, string] = [row.attempt_id, row.question_id]
+    if (!await tx.objectStore('answers').get(key)) await tx.objectStore('answers').put(row)
+  }
+  for (const row of queue) {
+    if (!await tx.objectStore('queue').get(row.client_event_id)) await tx.objectStore('queue').put(row)
+  }
+  for (const row of photos) {
+    if (!await tx.objectStore('photos').get(row.id)) await tx.objectStore('photos').put(row)
+  }
+  for (const row of deadLetters) {
+    if (!await tx.objectStore('deadLetters').get(row.client_event_id)) await tx.objectStore('deadLetters').put(row)
+  }
+  const meta = tx.objectStore('meta')
+  for (let i = 0; i < metaKeys.length; i++) {
+    const key = String(metaKeys[i])
+    const value = metaValues[i] as unknown
+    if (key.startsWith('seq:')) {
+      const current = Number(await meta.get(key)) || 0
+      await meta.put(Math.max(current, Number(value) || 0), key)
+    } else if (await meta.get(key) === undefined) {
+      await meta.put(value, key)
+    }
+  }
+  await meta.put(true, marker)
+  await tx.done
+  // Only delete after the target transaction commits. If deletion is blocked
+  // by another tab, the marker makes the next migration a no-op and partitions
+  // still prevent cross-account reads.
+  await deleteDatabase(LEGACY_DB_NAME)
+}
+
+async function deleteDatabase(name: string): Promise<boolean> {
+  const pending = connections.get(name)
+  connections.delete(name)
+  if (pending) {
+    try { (await pending).close() } catch { /* already closed/failed */ }
+  }
+  if (typeof indexedDB === 'undefined') return true
+  return await new Promise<boolean>(resolve => {
+    let done = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const finish = (ok: boolean) => {
+      if (done) return
+      done = true
+      if (timer) clearTimeout(timer)
+      resolve(ok)
+    }
+    try {
+      const request = indexedDB.deleteDatabase(name)
+      request.onsuccess = () => finish(true)
+      request.onerror = () => finish(false)
+      // Fail closed for account-switch: a blocked/unknown legacy DB must not
+      // later be migrated under a newly written token.
+      request.onblocked = () => finish(false)
+      timer = setTimeout(() => finish(false), 2000)
+    } catch { finish(false) }
+  })
+}
+
+/** Delete the current/previous account partition and the unpartitioned legacy
+ * database. Other account partitions remain isolated and are not readable. */
+export async function resetStudentData(
+  accountId = getStudentAccountId(),
+  strictCaches = false,
+): Promise<void> {
+  const names = new Set<string>([LEGACY_DB_NAME])
+  if (accountId) names.add(studentDbName(accountId))
+  else names.add(studentDbName(''))
+  const results = await Promise.all([...names].map(deleteDatabase))
+  await clearStudentCaches(strictCaches)
+  if (results.some(ok => !ok)) {
+    throw new Error('Data sesi lama tidak dapat dibersihkan. Tutup tab FlowCBT lain lalu coba lagi.')
+  }
+}
+
+/** Called before replacing a student session. A same-account login keeps its
+ * partition and leaves legacy data only when the captured legacy owner matches;
+ * openDb() then performs the ownership-checked migration. Unknown/different
+ * owners and account switches remove unpartitioned data instead. */
+export async function prepareStudentAccount(
+  nextAccountId: string,
+  legacyAccountId = getLegacyStudentAccountId(),
+): Promise<void> {
+  const previous = getStudentAccountId()
+  if (previous && previous !== nextAccountId) {
+    await resetStudentData(previous)
+  } else if (!previous || legacyAccountId !== nextAccountId) {
+    // Captured before access tokens are replaced. If the legacy owner is
+    // unknown or different, its DB must never be migrated into this account.
+    const deleted = await deleteDatabase(LEGACY_DB_NAME)
+    if (!deleted) throw new Error('Data sesi lama tidak dapat dibersihkan. Tutup tab FlowCBT lain lalu coba lagi.')
+    if (!previous) await clearStudentCaches()
+  }
+}
+
+export async function clearStudentCaches(strict = false): Promise<void> {
+  try {
+    if (typeof caches === 'undefined') return
+    const owned = (key: string) => key.startsWith('flowcbt') ||
+      key.includes('attempt') || key.includes('grading') || key.includes('result')
+    const keys = (await caches.keys()).filter(owned)
+    const deleted = await Promise.all(keys.map(key => caches.delete(key)))
+    if (!strict) return
+    // Explicit shared-device logout must not navigate while owned caches remain.
+    const remaining = (await caches.keys()).filter(owned)
+    if (deleted.some(ok => !ok) || remaining.length > 0) {
+      throw new Error('beberapa cache milik sesi masih tersisa')
+    }
+  } catch (error) {
+    // Session-expiry cleanup retains the legacy best-effort behavior. Strict
+    // mode is reserved for explicit logout/account-partition wipe promises.
+    if (!strict) return
+    const detail = error instanceof Error && error.message ? ` ${error.message}` : ''
+    throw new Error(`Cache data sesi tidak dapat dibersihkan. Tutup tab FlowCBT lain lalu coba lagi.${detail}`)
+  }
+}
+
+/* ---------- authenticated rich-media Blob cache (per account/path/MIME) ---------- */
+
+export async function getStudentMediaCache(
+  accountId: string,
+  path: string,
+): Promise<StudentMediaCacheRow | undefined> {
+  if (!accountId || getStudentAccountId() !== accountId) return undefined
+  const db = await openDb()
+  const tx = db.transaction('mediaCache', 'readwrite')
+  const candidates = (await tx.store.index('by_path').getAll(path)) as StudentMediaCacheRow[]
+  const selected = candidates.filter(row => row.account_id === accountId)
+    .sort((a, b) => b.last_accessed - a.last_accessed)[0]
+  if (!selected) {
+    await tx.done
+    return undefined
+  }
+  const touched = { ...selected, last_accessed: Date.now() }
+  await tx.store.put(touched)
+  await tx.done
+  return touched
+}
+
+export async function putStudentMediaCache(row: StudentMediaCacheRow): Promise<void> {
+  const currentAccount = getStudentAccountId()
+  if (!currentAccount || row.account_id !== currentAccount) {
+    throw new Error('Cache media siswa tidak sesuai dengan akun aktif.')
+  }
+  if (row.key !== studentMediaCacheKey(row.account_id, row.path, row.mime)) {
+    throw new Error('Key cache media tidak valid.')
+  }
+  const size = row.blob.size
+  if (size > STUDENT_MEDIA_LIMITS.maxEntryBytes || size > STUDENT_MEDIA_LIMITS.maxTotalBytes) {
+    throw new Error(`Media melebihi batas cache ${STUDENT_MEDIA_LIMITS.maxEntryBytes} byte/entri.`)
+  }
+  const db = await openDb()
+  const tx = db.transaction('mediaCache', 'readwrite')
+  const value = { ...row, size }
+  await tx.store.put(value)
+  const entries = (await tx.store.getAll()) as StudentMediaCacheRow[]
+  const owned = entries.filter(entry => entry.account_id === row.account_id)
+  const evict = planMediaCacheEviction(owned, STUDENT_MEDIA_LIMITS, row.key)
+  for (const key of evict) await tx.store.delete(key)
+  await tx.done
+}
+
+/** Explicit old-account cleanup used by session-expired/storage events. The
+ * account predicate prevents a late cleanup from touching a newer account. */
+export async function clearStudentMediaCache(accountId: string): Promise<void> {
+  if (!accountId) return
+  const db = await openRaw(studentDbName(accountId))
+  try {
+    const tx = db.transaction('mediaCache', 'readwrite')
+    const rows = (await tx.store.getAll()) as StudentMediaCacheRow[]
+    for (const row of rows) {
+      if (row.account_id === accountId) await tx.store.delete(row.key)
+    }
+    await tx.done
+  } finally {
+    db.close()
+  }
+}
+
+/* ---------- attempts (pra-muat & pemulihan FR-7.8) ---------- */
+
+export async function saveAttempt(rec: AttemptRecord): Promise<void> {
+  const db = await openDb()
+  const tx = db.transaction('attempts', 'readwrite')
+  const existing = await tx.store.get(rec.attempt_id) as AttemptRecord | undefined
+  // Whole-record React state can be stale after another tab commits submit.
+  // Merge inside the same transaction instead of blindly putting that state.
+  await tx.store.put(mergeAttemptRecord(existing, rec))
+  await tx.done
+}
+
+export async function getAttempt(id: string): Promise<AttemptRecord | undefined> {
+  return (await openDb()).get('attempts', id)
+}
+
+async function mutateAttempt(
+  attemptId: string,
+  mutate: (current: AttemptRecord) => AttemptRecord,
+): Promise<AttemptRecord> {
+  const db = await openDb()
+  const tx = db.transaction('attempts', 'readwrite')
+  const current = await tx.store.get(attemptId) as AttemptRecord | undefined
+  if (!current) throw new Error(`Attempt ${attemptId} tidak ditemukan di perangkat.`)
+  const next = mutate(current)
+  await tx.store.put(next)
+  await tx.done
+  return next
+}
+
+/* ---------- answers (jawaban terkini, overlay dirty) ---------- */
+
+export async function putAnswer(rec: AnswerRecord): Promise<void> {
+  const value = {
+    ...rec,
+    answer_present: rec.answer_present ?? (rec.answer !== null && rec.answer !== undefined),
+  } as AnswerRecord
+  await (await openDb()).put('answers', value)
+}
+
+export async function getAnswers(attemptId: string): Promise<AnswerRecord[]> {
+  const db = await openDb()
+  try { return await db.getAllFromIndex('answers', 'by_attempt', attemptId) } catch {
+    return (await db.getAll('answers')).filter(row => row.attempt_id === attemptId)
+  }
+}
+
+export async function clearAnswers(attemptId: string): Promise<void> {
+  const db = await openDb()
+  const tx = db.transaction('answers', 'readwrite')
+  let cur = await tx.store.index('by_attempt').openCursor(attemptId)
+  while (cur) {
+    await cur.delete()
+    cur = await cur.continue()
+  }
+  await tx.done
+}
+
+/* ---------- queue event sinkron ---------- */
+
+export async function enqueueRow(evt: QueueRow): Promise<QueueRow> {
+  const db = await openDb()
+  const tx = db.transaction(['queue', 'meta'], 'readwrite')
+  const queue = tx.objectStore('queue')
+  const meta = tx.objectStore('meta')
+  let row = { ...evt }
+  const key = `seq:${row.attempt_id}`
+  const current = await meta.get(key) as number | undefined
+  const currentSeq = typeof current === 'number' ? current : 0
+  if (!row.seq || row.seq <= 0) row.seq = currentSeq + 1
+  // Also advance the counter when a legacy caller supplies an explicit seq.
+  await meta.put(Math.max(currentSeq, row.seq), key)
+  await queue.put(row)
+  await tx.done
+  return row
+}
+
+/** Atomically persist the latest answer/flag and its queue event. Rapid edits
+ * coalesce only when the older row is not in flight; seq still increases so
+ * the server's last-write-wins rule remains correct. */
+export async function persistAnswerEvent(
+  evt: QueueRow,
+  protectedIds: ReadonlySet<string> = new Set(),
+): Promise<QueueRow> {
+  if (!evt.question_id) throw new Error('question_id wajib untuk event jawaban/flag')
+  const db = await openDb()
+  const tx = db.transaction(['answers', 'queue', 'meta'], 'readwrite')
+  const answers = tx.objectStore('answers')
+  const queue = tx.objectStore('queue')
+  const meta = tx.objectStore('meta')
+  const qid = evt.question_id
+  const key = `seq:${evt.attempt_id}`
+  const currentSeq = await meta.get(key) as number | undefined
+  const seq = (typeof currentSeq === 'number' ? currentSeq : 0) + 1
+  const previous = await answers.get([evt.attempt_id, qid]) as (AnswerRecord & { answer_present?: boolean }) | undefined
+  const isAnswer = evt.type === 'answer'
+  const hasPayloadAnswer = Object.prototype.hasOwnProperty.call(evt.payload, 'answer')
+  const answerPresent = isAnswer
+    ? true
+    : previous?.answer_present ?? (previous?.answer !== null && previous?.answer !== undefined)
+  const answer = isAnswer
+    ? (hasPayloadAnswer ? evt.payload.answer : null)
+    : previous?.answer ?? null
+  const flag = typeof evt.payload.flag === 'boolean'
+    ? evt.payload.flag
+    : isAnswer ? Boolean(previous?.flag ?? false) : Boolean(previous?.flag ?? false)
+  const timestamp = evt.client_ts || Date.now()
+  const answerRecord = {
+    attempt_id: evt.attempt_id,
+    question_id: qid,
+    answer,
+    answer_present: answerPresent,
+    flag,
+    seq,
+    dirty: true,
+    updated_at: timestamp,
+  } as AnswerRecord
+
+  let rows: QueueRow[] = []
+  try { rows = await queue.index('by_attempt').getAll(evt.attempt_id) } catch {
+    rows = (await queue.getAll()).filter(row => row.attempt_id === evt.attempt_id)
+  }
+  const coalescible = findCoalescibleEvent(rows, {
+    question_id: qid, type: evt.type, writer_id: evt.writer_id,
+  }, protectedIds)
+  const row: QueueRow = coalescible ? {
+    ...coalescible,
+    ...evt,
+    client_event_id: coalescible.client_event_id,
+    writer_id: evt.writer_id ?? coalescible.writer_id,
+    question_id: qid,
+    seq,
+    client_ts: timestamp,
+    payload: { ...coalescible.payload, ...evt.payload, question_id: qid, answer, flag },
+    dead_letter: false,
+    reject_reason: undefined,
+    rejected_at: undefined,
+  } : {
+    ...evt,
+    question_id: qid,
+    seq,
+    client_ts: timestamp,
+    payload: { ...evt.payload, question_id: qid, answer, flag },
+    dead_letter: false,
+  }
+
+  await meta.put(seq, key)
+  await answers.put(answerRecord)
+  await queue.put(row)
+  await tx.done
+  return row
 }
 
 export async function dequeue(clientEventId: string): Promise<void> {
-  ;(await openDb()).delete('queue', clientEventId)
+  await (await openDb()).delete('queue', clientEventId)
 }
 
 export async function getQueueFor(attemptId: string): Promise<QueueRow[]> {
   const db = await openDb()
-  try {
-    return await db.getAllFromIndex('queue', 'by_attempt', attemptId)
-  } catch {
-    // jaring pengaman: DB lama tanpa index → filter manual
-    const all = await db.getAll('queue')
-    return all.filter(r => r.attempt_id === attemptId)
+  let rows: QueueRow[]
+  try { rows = await db.getAllFromIndex('queue', 'by_attempt', attemptId) } catch {
+    rows = (await db.getAll('queue')).filter(row => row.attempt_id === attemptId)
   }
+  return rows.sort((a, b) => a.seq - b.seq)
+}
+
+export function isActiveQueueRow(row: QueueRow): boolean {
+  return !row.dead_letter
+}
+
+export async function getDeadLetters(attemptId: string): Promise<DeadLetterRow[]> {
+  const db = await openDb()
+  try {
+    return await db.getAllFromIndex('deadLetters', 'by_attempt', attemptId) as DeadLetterRow[]
+  } catch {
+    return (await getQueueFor(attemptId)).filter((row): row is DeadLetterRow =>
+      Boolean(row.dead_letter && row.reject_reason && row.rejected_at),
+    )
+  }
+}
+
+/** Record rejections in both the visible queue and a dead-letter store. The
+ * queue row is marked, not silently deleted, and flush filters it out. */
+export async function markRejected(
+  rejections: Array<{ client_event_id: string; reason: string }>,
+  attemptId: string,
+  expected?: QueueRow[],
+): Promise<void> {
+  if (!rejections.length) return
+  const db = await openDb()
+  const tx = db.transaction(['queue', 'deadLetters'], 'readwrite')
+  const queue = tx.objectStore('queue')
+  const dead = tx.objectStore('deadLetters')
+  for (const rejection of rejections) {
+    const row = await queue.get(rejection.client_event_id)
+    if (!row || row.attempt_id !== attemptId) continue
+    if (expected && !sameEventVersion(row, expected.find(item => item.client_event_id === row.client_event_id))) continue
+    const value: DeadLetterRow = {
+      ...row,
+      dead_letter: true,
+      reject_reason: rejection.reason || 'rejected_by_server',
+      rejected_at: Date.now(),
+    }
+    await queue.put(value)
+    await dead.put(value)
+  }
+  await tx.done
+}
+
+function sameEventVersion(row: QueueRow, expected: QueueRow | undefined): boolean {
+  if (!expected) return false
+  return row.seq === expected.seq && row.client_ts === expected.client_ts &&
+    JSON.stringify(row.payload) === JSON.stringify(expected.payload)
+}
+
+/** Persist that a network attempt may have reached the server. This flag is
+ * intentionally retained after failures/timeouts so a later edit cannot reuse
+ * an idempotency key whose old payload might already be stored server-side. */
+export async function markSendAttempted(rows: QueueRow[]): Promise<void> {
+  if (!rows.length) return
+  const db = await openDb()
+  const tx = db.transaction('queue', 'readwrite')
+  for (const expected of rows) {
+    const current = await tx.store.get(expected.client_event_id)
+    if (current && !current.send_attempted && sameEventVersion(current, expected)) {
+      await tx.store.put({ ...current, send_attempted: true })
+    }
+  }
+  await tx.done
+}
+
+/** Delete only IDs explicitly ACKed by the server. If a row changed while the
+ * request was in flight, its newer version is deliberately retained. */
+export async function removeAcked(clientEventIds: string[], expected?: QueueRow[]): Promise<void> {
+  if (!clientEventIds.length) return
+  const db = await openDb()
+  const tx = db.transaction('queue', 'readwrite')
+  for (const id of clientEventIds) {
+    const row = await tx.store.get(id)
+    if (!row) continue
+    if (expected && !sameEventVersion(row, expected.find(item => item.client_event_id === id))) continue
+    await tx.store.delete(id)
+  }
+  await tx.done
+}
+
+export function isPendingDeadLetter(row: QueueRow): boolean {
+  return Boolean(row.dead_letter && !row.resolved_at)
+}
+
+function durableElapsed(value: unknown, fallback = 0): number {
+  const numeric = typeof value === 'number' ? value : Number(value)
+  return Number.isFinite(numeric) && numeric >= 0 ? Math.round(numeric) : fallback
+}
+
+/** Capture the exact sync envelope while the queue row still exists. The
+ * elapsed value is immutable once persisted; a retry never substitutes zero or
+ * a newly computed duration. */
+export function submitEnvelopeFromRow(
+  row: QueueRow,
+  transport: SubmitTransport = 'answers:sync',
+): StoredSubmitEnvelope {
+  if (row.type !== 'submit') throw new Error('Envelope submit hanya dapat dibuat dari row submit.')
+  return {
+    client_event_id: row.client_event_id,
+    attempt_id: row.attempt_id,
+    type: 'submit',
+    payload: { ...row.payload },
+    client_ts: row.client_ts,
+    seq: row.seq,
+    transport,
+  }
+}
+
+function withSubmitEnvelope(
+  current: AttemptRecord,
+  row: QueueRow,
+  transport: SubmitTransport = 'answers:sync',
+): AttemptRecord {
+  const envelope = submitEnvelopeFromRow(row, transport)
+  const existing = current.submit_envelope
+  if (existing && existing.client_event_id === envelope.client_event_id &&
+    (existing.client_ts !== envelope.client_ts || existing.seq !== envelope.seq ||
+      JSON.stringify(existing.payload) !== JSON.stringify(envelope.payload))) {
+    throw { status: 409, code: 'SUBMIT_ENVELOPE_CHANGED', message: 'Envelope submit berubah setelah disimpan; pengiriman dihentikan.' }
+  }
+  if (existing && existing.client_event_id !== envelope.client_event_id) {
+    throw { status: 409, code: 'SUBMIT_ID_CHANGED', message: 'ID submit berubah; rekonsiliasi diperlukan.' }
+  }
+  const rowElapsed = durableElapsed(row.payload.client_elapsed_ms, 0)
+  const elapsed = current.submit_client_elapsed_ms ?? durableElapsed(existing?.payload.client_elapsed_ms, rowElapsed)
+  return {
+    ...current,
+    submit_client_elapsed_ms: elapsed,
+    submit_transport: current.submit_transport ?? existing?.transport ?? transport,
+    submit_envelope: existing ?? { ...envelope, payload: { ...envelope.payload, client_elapsed_ms: elapsed } },
+  }
+}
+
+function queueRowFromEnvelope(envelope: StoredSubmitEnvelope, sendAttempted: boolean): QueueRow {
+  return {
+    client_event_id: envelope.client_event_id,
+    attempt_id: envelope.attempt_id,
+    type: 'submit',
+    payload: { ...envelope.payload },
+    client_ts: envelope.client_ts,
+    seq: envelope.seq,
+    writer_id: 'submit-recovery',
+    send_attempted: sendAttempted || undefined,
+  }
+}
+
+function withSubmitPhase(
+  current: AttemptRecord,
+  phase: NonNullable<AttemptRecord['submit_phase']>,
+  eventId: string,
+  result?: Record<string, unknown>,
+  rejectReason?: string,
+): AttemptRecord {
+  const status = typeof result?.status === 'string' && isFinalAttemptStatus(result.status)
+    ? result.status as AttemptRecord['status']
+    : current.status
+  return {
+    ...current,
+    status,
+    submit_event_id: eventId,
+    submit_phase: phase,
+    submit_result: result ? { ...current.submit_result, ...result } : current.submit_result,
+    submit_version: (current.submit_version ?? 0) + 1,
+    submit_updated_at: Date.now(),
+    submit_reject_reason: rejectReason,
+    submit_reconciled_at: phase === 'reconciled' ? Date.now() : current.submit_reconciled_at,
+  }
+}
+
+export interface DurableSubmitState {
+  attempt: AttemptRecord
+  row?: QueueRow
+  eventId: string
+  duplicates: QueueRow[]
+}
+
+function directIdentityIssueForRecord(
+  attemptId: string,
+  current: AttemptRecord,
+  row?: QueueRow,
+): 'missing' | 'mismatch' | null {
+  return directSubmitIdentityIssue(attemptId, {
+    attempt_id: current.attempt_id,
+    submit_event_id: current.submit_event_id,
+    submit_client_elapsed_ms: current.submit_client_elapsed_ms,
+    queue_submit_event_id: row?.client_event_id,
+    queue_submit_attempt_id: row?.attempt_id,
+    queue_submit_elapsed_ms: row?.payload.client_elapsed_ms,
+    submit_transport: current.submit_transport,
+    submit_envelope: current.submit_envelope,
+  })
+}
+
+function assertDirectIdentity(current: AttemptRecord, attemptId: string, row?: QueueRow): void {
+  if (!isDirectSubmitTransport(current)) return
+  const issue = directIdentityIssueForRecord(attemptId, current, row)
+  if (!issue) return
+  throw {
+    status: 409,
+    code: issue === 'mismatch' ? 'SUBMIT_ID_CHANGED' : 'DIRECT_SUBMIT_METADATA_REQUIRED',
+    message: issue === 'mismatch'
+      ? 'Identitas attempt/envelope/row direct tidak sama; rekonsiliasi diperlukan.'
+      : 'Metadata direct tidak lengkap; deterministic ID/envelope/elapsed baru dilarang.',
+  }
+}
+
+async function queueRowsInTx(tx: any, attemptId: string): Promise<QueueRow[]> {
+  let rows: QueueRow[]
+  try { rows = await tx.objectStore('queue').index('by_attempt').getAll(attemptId) } catch {
+    rows = (await tx.objectStore('queue').getAll()).filter((row: QueueRow) => row.attempt_id === attemptId)
+  }
+  return rows.sort((a: QueueRow, b: QueueRow) => a.seq - b.seq)
+}
+
+export async function getDurableSubmitState(attemptId: string): Promise<DurableSubmitState | null> {
+  const db = await openDb()
+  const tx = db.transaction(['attempts', 'queue'], 'readonly')
+  const attempt = await tx.objectStore('attempts').get(attemptId) as AttemptRecord | undefined
+  if (!attempt) return null
+  const rows = await queueRowsInTx(tx, attemptId)
+  await tx.done
+  const submits = rows.filter(row => row.type === 'submit')
+  const row = submits.find(item => item.client_event_id === attempt.submit_event_id) ?? submits[0]
+  const direct = isDirectSubmitTransport(attempt)
+  const eventId = attempt.submit_event_id || (direct
+    ? attempt.submit_envelope?.client_event_id || row?.client_event_id || ''
+    : row?.client_event_id || deterministicSubmitEventId(attemptId))
+  return {
+    attempt,
+    row,
+    eventId,
+    duplicates: submits.filter(item => item.client_event_id !== eventId),
+  }
+}
+
+/** Atomically reserve/reuse the submit ID and its queue row across tabs. The
+ * deterministic fallback is only used after server reconciliation by the
+ * recovery coordinator; existing IDs always win. */
+export async function ensureDurableSubmit(
+  attemptId: string,
+  payload: Record<string, unknown>,
+): Promise<DurableSubmitState> {
+  const db = await openDb()
+  const tx = db.transaction(['attempts', 'queue', 'meta'], 'readwrite')
+  const attempts = tx.objectStore('attempts')
+  const queue = tx.objectStore('queue')
+  const meta = tx.objectStore('meta')
+  const current = await attempts.get(attemptId) as AttemptRecord | undefined
+  if (!current) throw new Error(`Attempt ${attemptId} tidak ditemukan di perangkat.`)
+  const rows = await queueRowsInTx(tx, attemptId)
+  const submits = rows.filter(row => row.type === 'submit')
+  const selected = submits.find(row => row.client_event_id === current.submit_event_id) ?? submits[0]
+  assertDirectIdentity(current, attemptId, selected)
+  const direct = isDirectSubmitTransport(current)
+  const eventId = current.submit_event_id || (direct
+    ? current.submit_envelope?.client_event_id || selected?.client_event_id || ''
+    : selected?.client_event_id || deterministicSubmitEventId(attemptId))
+  const duplicates = submits.filter(row => row.client_event_id !== eventId)
+  const phase = current.submit_phase ?? (selected?.dead_letter ? 'rejected' : selected?.send_attempted ? 'send_attempted' : 'pending')
+  const finalLocal = isFinalAttemptStatus(current.status)
+  const preservedElapsed = current.submit_client_elapsed_ms ??
+    durableElapsed(current.submit_envelope?.payload.client_elapsed_ms,
+      durableElapsed(selected?.payload.client_elapsed_ms, durableElapsed(payload.client_elapsed_ms, 0)))
+  const nextAttempt: AttemptRecord = {
+    ...current,
+    // A local final status is never downgraded by a stale recovery caller.
+    status: isFinalAttemptStatus(current.status) ? current.status : 'pending_sync',
+    submit_event_id: eventId,
+    submit_phase: phase,
+    submit_client_elapsed_ms: preservedElapsed,
+    submit_transport: current.submit_transport ?? current.submit_envelope?.transport ?? 'answers:sync',
+    submit_version: (current.submit_version ?? 0) + 1,
+    submit_updated_at: Date.now(),
+  }
+  let row = selected
+  const canReplayStoredEnvelope = !row && !finalLocal && duplicates.length === 0 &&
+    current.submit_envelope?.transport === 'answers:sync' &&
+    (phase === 'pending' || phase === 'send_attempted')
+  if (canReplayStoredEnvelope && current.submit_envelope) {
+    // Recreate the exact original sync envelope, never a fresh timestamp/seq or
+    // a direct /submit request. ACKed/reconciled rows are deliberately excluded.
+    row = queueRowFromEnvelope(current.submit_envelope, phase === 'send_attempted')
+    await queue.put(row)
+  } else if (!row && !finalLocal && duplicates.length === 0 && !current.submit_event_id) {
+    // Only a brand-new submit may receive a new envelope. A stored ID with a
+    // missing legacy row is ambiguous and must be reconciled, not rewritten.
+    const key = `seq:${attemptId}`
+    const currentSeq = Number(await meta.get(key)) || 0
+    const seq = currentSeq + 1
+    row = {
+      client_event_id: eventId,
+      attempt_id: attemptId,
+      type: 'submit',
+      payload: { ...payload, client_elapsed_ms: preservedElapsed },
+      client_ts: Date.now(),
+      seq,
+      writer_id: 'submit-coordinator',
+    }
+    await meta.put(seq, key)
+    await queue.put(row)
+  }
+  const withEnvelope = row ? withSubmitEnvelope(nextAttempt, row, 'answers:sync') : nextAttempt
+  await attempts.put(withEnvelope)
+  await tx.done
+  return { attempt: withEnvelope, row, eventId, duplicates }
+}
+
+/** Persist a direct/idempotent submit result or a final status observed from
+ * another tab. Active submit rows are retired only after this durable commit. */
+export async function commitSubmitResult(
+  attemptId: string,
+  eventId: string,
+  result: Record<string, unknown>,
+  phase: 'acked' | 'reconciled',
+): Promise<AttemptRecord> {
+  const db = await openDb()
+  const tx = db.transaction(['attempts', 'queue', 'deadLetters'], 'readwrite')
+  const attempts = tx.objectStore('attempts')
+  const queue = tx.objectStore('queue')
+  const dead = tx.objectStore('deadLetters')
+  const current = await attempts.get(attemptId) as AttemptRecord | undefined
+  if (!current) throw new Error(`Attempt ${attemptId} tidak ditemukan di perangkat.`)
+  if (current.submit_event_id && current.submit_event_id !== eventId && phase !== 'reconciled') {
+    throw { status: 409, code: 'SUBMIT_ID_CHANGED', message: 'ID submit berubah; rekonsiliasi diperlukan.' }
+  }
+  const direct = isDirectSubmitTransport(current)
+  if (direct && (!eventId || eventId !== current.submit_event_id)) {
+    throw { status: 409, code: 'SUBMIT_ID_CHANGED', message: 'ID direct pada commit tidak sama dengan record asli.' }
+  }
+  const rows = await queueRowsInTx(tx, attemptId)
+  // Final server status is authoritative during reconciliation. Preserve the
+  // newest local ID for audit rather than failing or minting a replacement.
+  const effectiveEventId = current.submit_event_id || eventId
+  const submitRow = rows.find(row => row.type === 'submit' && row.client_event_id === effectiveEventId)
+  assertDirectIdentity(current, attemptId, submitRow)
+  let next = withSubmitPhase(current, phase, effectiveEventId, result)
+  // The envelope write and transport retirement commit in one transaction; the
+  // attempt write is issued before the queue row is moved to the audit state.
+  if (submitRow) next = withSubmitEnvelope(next, submitRow, 'answers:sync')
+  await attempts.put(next)
+  for (const row of rows.filter(item => item.type === 'submit')) {
+    // Retire local transport without sending it again. Unlike an ACK, this is a
+    // reconciliation audit record, so the visible queue retains a resolved
+    // dead-letter instead of silently deleting the row.
+    const resolved = {
+      ...row,
+      dead_letter: true,
+      reject_reason: row.reject_reason ?? 'reconciled_server_final',
+      rejected_at: row.rejected_at ?? Date.now(),
+      resolved_at: row.resolved_at ?? Date.now(),
+      resolution: row.resolution ?? 'server_final',
+      claim_id: undefined,
+      claim_expires_at: undefined,
+    } as DeadLetterRow
+    await queue.put(resolved)
+    await dead.put(resolved)
+  }
+  await tx.done
+  return next
+}
+
+/** Claim and read back the exact rows that may be sent. IndexedDB readwrite
+ * transactions serialize this operation with answer writers in other tabs. */
+export async function claimQueueBatch(
+  attemptId: string,
+  claimId: string,
+  limit = 50,
+  now = Date.now(),
+): Promise<QueueRow[]> {
+  const db = await openDb()
+  const tx = db.transaction(['queue', 'attempts'], 'readwrite')
+  const queue = tx.objectStore('queue')
+  const attempts = tx.objectStore('attempts')
+  const rows = await queueRowsInTx(tx, attemptId)
+  const claimed: QueueRow[] = []
+  for (const row of rows) {
+    if (claimed.length >= limit) break
+    if (row.type === 'submit') {
+      const current = await attempts.get(attemptId) as AttemptRecord | undefined
+      if (!current) throw new Error(`Attempt ${attemptId} tidak ditemukan; submit tidak dikirim.`)
+      assertDirectIdentity(current, attemptId, row)
+      if (isDirectSubmitTransport(current)) {
+        throw {
+          status: 409,
+          code: 'DIRECT_SUBMIT_TRANSPORT_REQUIRED',
+          message: 'Row direct tidak boleh dikirim melalui answers:sync; gunakan recovery direct dengan envelope asli.',
+        }
+      }
+    }
+    const next = claimQueueRow(row, claimId, now, QUEUE_CLAIM_LEASE_MS)
+    if (!next) continue
+    await queue.put(next)
+    const readback = await queue.get(next.client_event_id) as QueueRow | undefined
+    if (!readback || !canApplyQueueReceipt(readback, next, claimId)) continue
+    claimed.push(readback)
+    if (readback.type === 'submit') {
+      const current = await attempts.get(attemptId) as AttemptRecord | undefined
+      if (!current) throw new Error(`Attempt ${attemptId} tidak ditemukan; submit tidak dikirim.`)
+      const phased = withSubmitPhase(current, 'send_attempted', readback.client_event_id)
+      // Persist before fetch: even a timeout/loss of response now has the
+      // exact replay envelope and final elapsed value on AttemptRecord.
+      await attempts.put(withSubmitEnvelope(phased, readback, 'answers:sync'))
+    }
+  }
+  await tx.done
+  return claimed
+}
+
+export async function releaseQueueClaims(attemptId: string, claimId: string): Promise<void> {
+  const db = await openDb()
+  const tx = db.transaction('queue', 'readwrite')
+  const rows = await queueRowsInTx(tx, attemptId)
+  for (const row of rows) {
+    if (row.claim_id === claimId) await tx.store.put(releaseQueueClaim(row, claimId))
+  }
+  await tx.done
+}
+
+/** Apply ACKs/rejections only to the exact claimed versions and update submit
+ * phase in the same transaction as queue removal. */
+export async function applySyncReceipt(
+  attemptId: string,
+  claimId: string,
+  expected: QueueRow[],
+  ackedIds: string[],
+  rejections: Array<{ client_event_id: string; reason: string }>,
+  serverStatus = '',
+): Promise<{ acked: string[]; rejected: string[] }> {
+  const db = await openDb()
+  const tx = db.transaction(['queue', 'deadLetters', 'attempts'], 'readwrite')
+  const queue = tx.objectStore('queue')
+  const dead = tx.objectStore('deadLetters')
+  const attempts = tx.objectStore('attempts')
+  const acked = new Set(ackedIds)
+  const rejected = new Map(rejections.map(item => [item.client_event_id, item.reason]))
+  const applied = { acked: [] as string[], rejected: [] as string[] }
+  for (const expectedRow of expected) {
+    const id = expectedRow.client_event_id
+    const current = await queue.get(id) as QueueRow | undefined
+    if (!current || !canApplyQueueReceipt(current, expectedRow, claimId)) continue
+    if (acked.has(id)) {
+      if (current.type === 'submit') {
+        const attempt = await attempts.get(attemptId) as AttemptRecord | undefined
+        if (!attempt) throw new Error(`Attempt ${attemptId} tidak ditemukan; ACK submit tidak diterapkan.`)
+        const result = serverStatus ? { attempt_id: attemptId, status: serverStatus } : undefined
+        const phased = withSubmitPhase(attempt, 'acked', id, result)
+        // Durable envelope/result first, queue ACK removal second, atomically.
+        await attempts.put(withSubmitEnvelope(phased, current, 'answers:sync'))
+      }
+      await queue.delete(id)
+      applied.acked.push(id)
+    } else if (rejected.has(id)) {
+      const reason = rejected.get(id) || 'rejected_by_server'
+      if (current.type === 'submit') {
+        const attempt = await attempts.get(attemptId) as AttemptRecord | undefined
+        if (!attempt) throw new Error(`Attempt ${attemptId} tidak ditemukan; rejection submit tidak diterapkan.`)
+        const phased = withSubmitPhase(attempt, 'rejected', id, undefined, reason)
+        await attempts.put(withSubmitEnvelope(phased, current, 'answers:sync'))
+      }
+      const value: DeadLetterRow = {
+        ...current,
+        dead_letter: true,
+        reject_reason: reason,
+        rejected_at: Date.now(),
+        claim_id: undefined,
+        claim_expires_at: undefined,
+      }
+      await queue.put(value)
+      await dead.put(value)
+      applied.rejected.push(id)
+    }
+  }
+  await tx.done
+  return applied
+}
+
+export interface FinalQueueReconciliation {
+  pending: number
+  claimed: number
+  rejected: number
+  resolvedRejected: number
+  reconciled: boolean
+}
+
+/** Resolve every non-submit transport after a server-final status is found.
+ * Rows actually ACKed by flush have already disappeared. Anything still
+ * unacknowledged becomes a visible, resolved partial audit row; a live claim
+ * owned by another tab is left alone until that tab finishes or its lease
+ * expires, preventing a late ACK from being overwritten. */
+export async function resolveNonSubmitRowsAfterFinal(
+  attemptId: string,
+  now = Date.now(),
+): Promise<FinalQueueReconciliation> {
+  const db = await openDb()
+  const tx = db.transaction(['queue', 'deadLetters', 'attempts'], 'readwrite')
+  const queue = tx.objectStore('queue')
+  const dead = tx.objectStore('deadLetters')
+  const attempts = tx.objectStore('attempts')
+  const before = await queueRowsInTx(tx, attemptId)
+  let claimed = 0
+  for (const row of before) {
+    if (row.type === 'submit') continue
+    if (!row.dead_letter) {
+      if (row.claim_id && (row.claim_expires_at ?? 0) > now) {
+        claimed += 1
+        continue
+      }
+      const resolved = {
+        ...row,
+        dead_letter: true,
+        reject_reason: row.reject_reason ?? 'not_acked_before_server_final',
+        rejected_at: row.rejected_at ?? now,
+        resolved_at: now,
+        resolution: 'partial_unacknowledged_server_final',
+        claim_id: undefined,
+        claim_expires_at: undefined,
+      } as DeadLetterRow
+      await queue.put(resolved)
+      await dead.put(resolved)
+    } else if (!row.resolved_at) {
+      const resolved = {
+        ...row,
+        resolved_at: now,
+        resolution: row.resolution ?? 'rejected_before_server_final',
+        claim_id: undefined,
+        claim_expires_at: undefined,
+      } as DeadLetterRow
+      await queue.put(resolved)
+      await dead.put(resolved)
+    }
+  }
+
+  const rows = await queueRowsInTx(tx, attemptId)
+  const nonSubmit = rows.filter(row => row.type !== 'submit')
+  const pending = rows.filter(row => !row.dead_letter).length
+  const unresolved = rows.filter(row => row.dead_letter && !row.resolved_at).length
+  const rejected = nonSubmit.filter(row => row.dead_letter).length
+  const resolvedRejected = nonSubmit.filter(row => row.dead_letter && row.resolved_at).length
+  const reconciled = pending === 0 && unresolved === 0
+  const attempt = await attempts.get(attemptId) as AttemptRecord | undefined
+  if (attempt) {
+    await attempts.put({
+      ...attempt,
+      submit_partial: rejected > 0 || !reconciled,
+      submit_rejected_count: rejected,
+      submit_queue_reconciled_at: reconciled ? now : undefined,
+      submit_version: (attempt.submit_version ?? 0) + 1,
+      submit_updated_at: now,
+    })
+  }
+  await tx.done
+  return { pending, claimed, rejected, resolvedRejected, reconciled }
+}
+
+/** Keep the dirty overlay accurate after ACKs without clearing a newer edit. */
+export async function reconcileAnswerDirty(attemptId: string): Promise<void> {
+  const db = await openDb()
+  const rows = await getAnswers(attemptId)
+  const queue = await getQueueFor(attemptId)
+  const tx = db.transaction('answers', 'readwrite')
+  for (const row of rows) {
+    // Dead-letter rows remain dirty too: a rejected answer is not a clean
+    // server-backed answer and must not be overwritten by a later merge.
+    const pending = queue.some(event => event.question_id === row.question_id &&
+      (!event.dead_letter || !event.resolved_at))
+    if (row.dirty !== pending) await tx.store.put({ ...row, dirty: pending })
+  }
+  await tx.done
 }
 
 /* ---------- photos (snapshot proktor offline→online) ---------- */
 
-/** Batas foto menunggu-kirim per attempt — yang tertua dibuang (hemat kuota). */
 export const MAX_PENDING_PHOTOS = 30
 
-export async function savePhoto(row: { id: string; attempt_id: string; data_url: string; taken_at: number }): Promise<void> {
+export async function savePhoto(row: PhotoRow): Promise<void> {
   const db = await openDb()
   await db.put('photos', row)
-  // Jaga jumlah foto pending per attempt ≤ MAX_PENDING_PHOTOS: buang tertua.
   const all = (await db.getAll('photos')).filter(p => p.attempt_id === row.attempt_id)
   if (all.length > MAX_PENDING_PHOTOS) {
     all.sort((a, b) => a.taken_at - b.taken_at)
     const excess = all.slice(0, all.length - MAX_PENDING_PHOTOS)
     const tx = db.transaction('photos', 'readwrite')
-    for (const p of excess) tx.store.delete(p.id)
+    for (const p of excess) await tx.store.delete(p.id)
     await tx.done
     console.warn(`[proktor] Antrean foto melebihi ${MAX_PENDING_PHOTOS} — foto tertua dihapus.`)
   }
 }
 
-export async function getPendingPhotos(attemptId: string): Promise<Array<{ id: string; attempt_id: string; data_url: string; taken_at: number }>> {
+export async function getPendingPhotos(attemptId: string): Promise<PhotoRow[]> {
   const db = await openDb()
-  const all = await db.getAll('photos')
-  return all.filter(p => p.attempt_id === attemptId)
+  return (await db.getAll('photos')).filter(p => p.attempt_id === attemptId)
 }
 
 export async function deletePhoto(id: string): Promise<void> {
-  ;(await openDb()).delete('photos', id)
+  await (await openDb()).delete('photos', id)
 }
 
 /* ---------- meta KV (profil, offset server, seq counter) ---------- */
 
 export async function getMeta<T>(key: string, def: T): Promise<T> {
   try {
-    const v = (await openDb()).get('meta', key)
-    return ((await v) ?? def) as T
-  } catch {
-    return def
-  }
+    const value = await (await openDb()).get('meta', key)
+    return (value ?? def) as T
+  } catch { return def }
 }
 
 export async function setMeta(key: string, value: unknown): Promise<void> {
-  ;(await openDb()).put('meta', value, key)
+  await (await openDb()).put('meta', value, key)
 }
 
-/** Seq berikutnya (monoton per attempt — FR-7.3: konflik last-write-wins via seq).
- * ATOMIK: baca+ tulis dalam SATU transaksi IDB agar dua event bersamaan
- * tidak mendapat nomor seq kembar. */
 export async function bumpSeq(attemptId: string): Promise<number> {
   const db = await openDb()
   const tx = db.transaction('meta', 'readwrite')
   const key = `seq:${attemptId}`
-  const cur = (await tx.store.get(key)) as number | undefined
-  const next = (typeof cur === 'number' ? cur : 0) + 1
-  tx.store.put(next, key)
+  const current = await tx.store.get(key) as number | undefined
+  const next = (typeof current === 'number' ? current : 0) + 1
+  await tx.store.put(next, key)
   await tx.done
   return next
 }
 
-/* ---------- pembatasan antrean (payload & foto, FR-7.3) ---------- */
+/* ---------- pembatasan antrean ---------- */
 
-/** Batas event per attempt (AC-3): di atas ini event nav/flag terlama dibuang,
- * jawaban/violation/submit dipertahankan. */
 export const MAX_QUEUE_EVENTS = 800
 
-/** Jaga ukuran antrean per attempt ≤ max: buang event nav/flag TERLAMA dulu
- * (jawaban tetap — data nilai tidak boleh hilang). */
+/** Only navigational noise is evicted. Answers, flags, violations and submit
+ * are never discarded just to satisfy a queue-size target. */
 export async function trimQueue(attemptId: string, max: number = MAX_QUEUE_EVENTS): Promise<void> {
   const db = await openDb()
-  const rows = (await db.getAllFromIndex('queue', 'by_attempt', attemptId)) as QueueRow[]
+  const rows = await getQueueFor(attemptId)
   let excess = rows.length - max
   if (excess <= 0) return
-  const droppable = rows
-    .filter(r => r.type === 'nav' || r.type === 'flag')
-    .sort((a, b) => a.seq - b.seq) // terlama dulu
+  const droppable = rows.filter(row => row.type === 'nav' && isActiveQueueRow(row)).sort((a, b) => a.seq - b.seq)
   if (!droppable.length) return
   const tx = db.transaction('queue', 'readwrite')
-  for (const r of droppable) {
+  for (const row of droppable) {
     if (excess <= 0) break
-    tx.store.delete(r.client_event_id)
+    await tx.store.delete(row.client_event_id)
     excess--
   }
   await tx.done
 }
 
-/** Kumpulan question_id yang masih punya event BELUM ter-ACK di antrean.
- * Dipakai merge recovery: jawaban lokal dgn event antrean dianggap lebih baru
- * daripada salinan server (FR-7.8). */
+/** Question IDs with local events (including dead letters) must win over a
+ * stale server overlay during recovery. */
 export async function getQueuedQuestionIds(attemptId: string): Promise<Set<string>> {
   const rows = await getQueueFor(attemptId)
   const set = new Set<string>()
-  for (const r of rows) {
-    if (r.question_id) set.add(r.question_id)
-  }
+  for (const row of rows) if (row.question_id) set.add(row.question_id)
   return set
 }

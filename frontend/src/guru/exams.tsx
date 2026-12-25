@@ -2,7 +2,7 @@
 // Tampilan Design System v3 "Portal Ujian": kepala institusional, KPI ringkas,
 // toolbar + tab status, tabel padat (mobile → kartu via .responsive-table).
 import { useState } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from 'react-router-dom'
 import { api } from '@/lib/api'
 import { toast } from '@/components/toast'
@@ -11,6 +11,7 @@ import {
   Callout,
   EmptyState,
   ErrorBox,
+  LoadMore,
   PageHeader,
   Panel,
   SearchBox,
@@ -24,7 +25,8 @@ import {
   type SortDir,
 } from './ui'
 import { IconCheck, IconClock, IconCopy, IconEdit, IconExam, IconInfo, IconPlus } from '@/components/icons'
-import { asDict, copyText, errMessage, fmtDateTime, qRows, unwrap, unwrapList } from './types'
+import { asDict, copyText, errMessage, fmtDateTime, qs, unwrap } from './types'
+import { useCursorPagination } from './useCursorPagination'
 
 export default function Exams() {
   const qc = useQueryClient()
@@ -38,12 +40,15 @@ export default function Exams() {
   }
   const busy = busyFor !== null
 
-  // filter tampilan (tidak mengubah query): pencarian + tab status
+  // Filter atas data yang sudah dimuat; pagination server tetap memakai cursor.
   const [search, setSearch] = useState('')
   const [tab, setTab] = useState('all')
 
-  const list = useQuery({ queryKey: ['exams'], queryFn: async () => unwrapList(await api('/exams')) })
-  const rows = qRows(list)
+  const list = useCursorPagination(
+    ['exams', 'list'],
+    cursor => `/exams${qs({ limit: 20, cursor: cursor || undefined })}`,
+  )
+  const rows = list.rows
 
   const published = rows.filter(r => String(r.status ?? '') === 'published')
   const drafts = rows.filter(r => String(r.status ?? '') === 'draft')
@@ -130,7 +135,7 @@ export default function Exams() {
       <div className="grid grid-cols-2 gap-2.5 sm:gap-3 lg:grid-cols-4">
         {list.isLoading ? (
           <div className="col-span-2 lg:col-span-4"><SkeletonRows rows={2} cols={4} /></div>
-        ) : list.isError ? null : (
+        ) : list.isError && rows.length === 0 ? null : (
           <>
             <StatCard
               label="Total ujian"
@@ -174,13 +179,21 @@ export default function Exams() {
         icon={<IconExam size={15} />}
         action={<span className="chip mono">{rows.length}</span>}
         flush
+        footer={list.next ? (
+          <LoadMore
+            count={rows.length}
+            label="ujian"
+            busy={list.isFetchingNextPage}
+            onClick={() => void list.fetchNextPage()}
+          />
+        ) : undefined}
       >
         <div className="border-b border-border p-3">
           <TableToolbar count={filtered.length} label="ujian">
             <SearchBox
               className="w-full sm:w-64"
-              label="Cari ujian, mapel, kode, atau token"
-              placeholder="Cari ujian / kode…"
+              label="Cari ujian yang dimuat, mapel, kode, atau token"
+              placeholder="Cari dalam data yang dimuat…"
               value={search}
               onChange={setSearch}
             />
@@ -191,7 +204,7 @@ export default function Exams() {
 
         {list.isLoading ? (
           <div className="p-3"><SkeletonRows rows={4} cols={4} /></div>
-        ) : list.isError ? (
+        ) : list.isError && rows.length === 0 ? (
           <div className="p-3"><ErrorBox error={list.error} onRetry={() => void list.refetch()} /></div>
         ) : rows.length === 0 ? (
           <EmptyState icon={<IconExam size={20} />} title="Belum ada ujian">
@@ -288,6 +301,9 @@ export default function Exams() {
               </tbody>
             </table>
           </div>
+        )}
+        {list.isError && rows.length > 0 && (
+          <div className="border-t border-border p-3"><ErrorBox error={list.error} onRetry={() => void list.refetch()} /></div>
         )}
       </Panel>
 

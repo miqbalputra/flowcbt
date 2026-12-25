@@ -3,9 +3,12 @@
 // (FR-7.2: server → simpan IndexedDB → buka runner).
 import { useEffect, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
-import { saveAttempt } from '../db'
-import { examDetail, getServerAttempt, normalizeQuestions, startExam } from '../lib/student-api'
-import { errMessage, fmtDateTime, getProfile, lastExamToken } from '../lib/util'
+import { getAttempt, getAnswers, putAnswer, saveAttempt } from '../db'
+import { getStudentAccountId } from '@/lib/api'
+import { examDetail, getServerAttempt, normalizeQuestions, startExam, toEpochMs } from '../lib/student-api'
+import { fmtDateTime, getProfile, lastExamToken } from '../lib/util'
+import { examErrorCode, examErrorMessage } from '../lib/exam-errors'
+import { preloadStudentMedia } from '../lib/student-media'
 import { SiswaLayout, Panel, MetaRow, TextField } from '../components/SiswaLayout'
 import { toast } from '@/components/toast'
 import {
@@ -38,7 +41,7 @@ export default function Start() {
   const { id = '' } = useParams()
   const nav = useNavigate()
   const [detail, setDetail] = useState<Record<string, unknown> | null>(null)
-  const [detailErr, setDetailErr] = useState(false)
+  const [detailError, setDetailError] = useState<{ code: string; message: string } | null>(null)
   const [token, setToken] = useState(() => lastExamToken())
   const [agree, setAgree] = useState(false)
   const [camOk, setCamOk] = useState(false)
@@ -52,12 +55,12 @@ export default function Start() {
       .then(d => {
         if (!alive) return
         setDetail(d)
-        setDetailErr(false)
+        setDetailError(null)
       })
-      .catch(() => {
+      .catch(e => {
         if (!alive) return
         setDetail(null)
-        setDetailErr(true)
+        setDetailError({ code: examErrorCode(e), message: examErrorMessage(e, getProfile().isGuest) })
       })
     return () => {
       alive = false
@@ -69,11 +72,16 @@ export default function Start() {
   const cameraRequired = Boolean(rules.camera_required)
   const attemptsUsed = Number(detail?.attempts_used ?? 0)
   const maxAttempts = Number(detail?.max_attempts ?? 0)
+  const detailBlocked = Boolean(detailError && ['NOT_OPEN', 'EXAM_CLOSED', 'NOT_ASSIGNED', 'FORBIDDEN'].includes(detailError.code))
 
   const tokenOk = token.trim().length >= 4
 
   async function submit() {
     if (!agree) return
+    if (detailBlocked) {
+      setErr(detailError?.message ?? 'Ujian belum dapat dimulai.')
+      return
+    }
     if (!tokenOk) {
       setErr('Masukkan token ujian yang diberikan pengawas (4–12 karakter).')
       return
@@ -88,39 +96,69 @@ export default function Start() {
       setStage('server')
       const res = await startExam(id, token.trim())
       const pack = (res.package ?? ({} as AttemptPackage)) as AttemptPackage
-      // Resume lama (atau server tanpa paket): ambil soal dari view attempt.
+      const previous = await getAttempt(res.attempt_id)
+      let view: Awaited<ReturnType<typeof getServerAttempt>> | null = null
+      try { view = await getServerAttempt(res.attempt_id) } catch { /* pakai paket start/lokal */ }
+
       let questions = normalizeQuestions((pack.questions ?? []) as FetchedQuestion[])
-      if (questions.length === 0 && res.attempt_id) {
-        try {
-          const view = await getServerAttempt(res.attempt_id)
-          questions = normalizeQuestions((view.package?.questions ?? []) as FetchedQuestion[])
-        } catch {
-          /* offline-first: IDB kosong → halaman Attempt akan memulihkan sendiri */
-        }
+      if (!questions.length) questions = normalizeQuestions((view?.package?.questions ?? []) as FetchedQuestion[])
+      if (!questions.length && previous) questions = normalizeQuestions(previous.questions)
+      if (!questions.length) throw new Error('Paket soal belum tersimpan. Periksa koneksi lalu coba mulai lagi.')
+
+      // Resume tidak boleh menimpa overlay lokal dengan record kosong.
+      const localRows = previous ? await getAnswers(res.attempt_id) : []
+      const answers: Record<string, unknown> = { ...(view?.answers ?? previous?.answers ?? {}) }
+      const flags: Record<string, boolean> = { ...(view?.flags ?? previous?.flags ?? {}) }
+      for (const row of localRows) {
+        const present = row.answer_present ?? (row.answer !== null && row.answer !== undefined)
+        if (present) answers[row.question_id] = row.answer
+        flags[row.question_id] = Boolean(row.flag)
       }
+      const localIds = new Set(localRows.map(row => row.question_id))
+      const allQids = new Set([...Object.keys(answers), ...Object.keys(flags)])
+      await Promise.all([...allQids].filter(qid => !localIds.has(qid)).map(qid => {
+        const present = Object.prototype.hasOwnProperty.call(answers, qid)
+        return putAnswer({
+          attempt_id: res.attempt_id, question_id: qid,
+          answer: present ? answers[qid] : null, answer_present: present,
+          flag: Boolean(flags[qid]), seq: 0, dirty: false, updated_at: Date.now(),
+        })
+      }))
+
       setStage('save')
+      const serverStatus = String(view?.attempt?.status ?? '')
+      const status = ['submitted', 'graded', 'expired', 'disqualified'].includes(serverStatus)
+        ? serverStatus as AttemptRecord['status']
+        : previous?.status === 'pending_sync' ? 'pending_sync' : 'in_progress'
       const rec: AttemptRecord = {
         attempt_id: res.attempt_id,
-        exam_name: (pack.name as string) ?? 'Ujian',
-        exam_code: (detail?.exam_code as string) ?? (pack.exam_code as string) ?? '',
-        subject_name: (pack.subject_name as string) ?? '',
+        exam_name: String(pack.name ?? view?.attempt?.exam_name ?? previous?.exam_name ?? detail?.name ?? 'Ujian'),
+        // Jangan jadikan kode pada view detail sebagai dependency: kontrak yang
+        // tidak menyerialisasi field itu harus tetap didukung. Kode lama hanya
+        // dipakai bila memang sudah ada di paket/resume yang berwenang.
+        exam_code: String(pack.exam_code ?? previous?.exam_code ?? ''),
+        subject_name: String(pack.subject_name ?? previous?.subject_name ?? detail?.subject_name ?? ''),
         questions,
-        deadline_at: res.deadline_at,
-        server_offset: res.server_offset_ms,
-        started_at: res.started_at,
-        status: 'in_progress',
-        profile: getProfile(),
+        deadline_at: res.deadline_at || toEpochMs(view?.attempt?.deadline_at) || previous?.deadline_at || 0,
+        server_offset: res.server_offset_ms || view?.server_offset_ms || previous?.server_offset || 0,
+        started_at: res.started_at || toEpochMs(view?.attempt?.started_at) || previous?.started_at || Date.now(),
+        status,
+        profile: previous?.profile ?? getProfile(),
+        answers,
+        flags,
+        account_id: getStudentAccountId() || undefined,
       }
+      // Paket dan overlay harus durabel sebelum runner/status sukses dibuka.
       await saveAttempt(rec)
+      // Package is durable first; media then warms in the background without
+      // holding the exam start hostage to a slow image host.
+      void preloadStudentMedia(questions)
       setStage('done')
-      nav(`/s/attempt/${res.attempt_id}`)
+      nav(['submitted', 'graded', 'expired', 'disqualified'].includes(status)
+        ? `/s/attempt/${res.attempt_id}/done`
+        : `/s/attempt/${res.attempt_id}`)
     } catch (er) {
-      const msg = errMessage(er)
-      setErr(
-        /validasi|validation|required/i.test(msg)
-          ? 'Token tidak valid atau belum diisi. Periksa kembali token dari pengawas.'
-          : msg,
-      )
+      setErr(examErrorMessage(er, getProfile().isGuest))
       setStage('idle')
       setBusy(false)
     }
@@ -139,8 +177,7 @@ export default function Start() {
           <Panel title="Identitas Ujian" icon={<IconClipboard size={15} />}>
             <h2 className="text-base font-bold leading-snug">{String(detail?.name ?? 'Ujian')}</h2>
             <p className="mt-0.5 text-xs text-muted">
-              {String(detail?.subject_name ?? 'Mata pelajaran')} · Kode{' '}
-              <span className="mono font-semibold text-text">{String(detail?.exam_code ?? '—')}</span>
+              {String(detail?.subject_name ?? 'Mata pelajaran')} · Akses diverifikasi melalui sesi dan token ujian.
             </p>
             <dl className="mt-3">
               <MetaRow label="Jadwal buka" value={fmtDateTime(detail?.open_at as string)} />
@@ -201,10 +238,10 @@ export default function Start() {
                   : 'Wajib diisi — 4–12 karakter, tidak peka huruf besar/kecil.'
               }
             />
-            {detailErr && (
-              <p role="alert" className="mt-2 flex items-start gap-1.5 text-[13px] text-warn">
+            {detailError && (
+              <p role="alert" className="mt-2 flex items-start gap-1.5 rounded border border-warn-line bg-warn-soft p-2 text-[13px] text-warn">
                 <IconWarn size={14} className="mt-0.5 shrink-0" />
-                Detail ujian gagal dimuat — periksa koneksimu sebelum melanjutkan.
+                {detailError.message}
               </p>
             )}
           </Panel>
@@ -266,7 +303,7 @@ export default function Start() {
               <button
                 type="button"
                 className="btn btn-primary btn-block btn-lg"
-                disabled={busy || !agree || !tokenOk || (cameraRequired && cameraOn && !camOk)}
+                disabled={busy || detailBlocked || !agree || !tokenOk || (cameraRequired && cameraOn && !camOk)}
                 onClick={submit}
               >
                 <IconCheck size={18} />

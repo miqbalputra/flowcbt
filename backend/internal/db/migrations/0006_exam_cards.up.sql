@@ -31,4 +31,4 @@ DROP POLICY IF EXISTS tenant_isolation_exam_cards ON exam_cards;
 CREATE POLICY tenant_isolation_exam_cards ON exam_cards
   USING (tenant_id::text = current_setting('app.tenant_id', true));
 
-GRANT SELECT, INSERT, UPDATE, DELETE ON exam_cards TO flowcbt_app;
+-- Hak exam_cards dipasang pada tahap grant/verify setelah seluruh migrasi.

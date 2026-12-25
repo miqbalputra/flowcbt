@@ -1,21 +1,20 @@
 // Registrasi sekolah/admin — 7 field dengan jenjang select (FR-1.1)
 import { useState, type FormEvent } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
-import { api } from '@/lib/api'
+import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { send } from '../rpc'
 import { toast } from '@/components/toast'
-import { errMessage, unwrap } from '../types'
+import { asDict, errMessage } from '../types'
 import { AuthShell } from './shell'
+import VerifyEmailPage from './verify-email'
 
 const LEVELS = ['PAUD/TK', 'SD/MI', 'SMP/MTs', 'SMA/SMK/MA', 'Perguruan Tinggi', 'Kursus/Bimbel', 'Lainnya']
 
 export default function Register() {
   const nav = useNavigate()
+  const [searchParams] = useSearchParams()
   const [form, setForm] = useState({
     full_name: '', email: '', phone: '', password: '', confirm: '', school_name: '', school_level: LEVELS[1],
   })
-  const [verifyToken, setVerifyToken] = useState('')
-  const [tokenInput, setTokenInput] = useState('')
   const [busy, setBusy] = useState(false)
   const set = (k: keyof typeof form) => (e: { target: { value: string } }) =>
     setForm(f => ({ ...f, [k]: e.target.value }))
@@ -26,22 +25,23 @@ export default function Register() {
     if (form.password !== form.confirm) { toast('Konfirmasi password tidak sama', 'error'); return }
     setBusy(true)
     try {
-      const res = unwrap(await send('/auth/register', ({
-          full_name: form.full_name,
-          email: form.email,
-          phone: form.phone,
-          password: form.password,
-          school_name: form.school_name,
-          school_level: form.school_level,
-        }), 'POST'))
-      // mode dev: token verifikasi dikirim langsung di respons (email worker belum ada)
-      const devToken = String(res.verify_token ?? res.token ?? '')
+      const raw = asDict(await send('/auth/register', ({
+        full_name: form.full_name,
+        email: form.email,
+        phone: form.phone,
+        password: form.password,
+        school_name: form.school_name,
+        school_level: form.school_level,
+      }), 'POST'))
+      const res = asDict(raw.data ?? raw)
+      // Token hanya dikembalikan pada lingkungan development; production memakai email.
+      const devToken = String(res.verify_token ?? res.token ?? raw.verify_token ?? raw.token ?? '')
       if (devToken) {
-        setVerifyToken(devToken)
-        toast('Registrasi berhasil — verifikasi email Anda (token dev tersedia)', 'success')
+        toast('Registrasi berhasil — lanjutkan verifikasi email.', 'success')
+        nav(`/verify-email?context=activation&token=${encodeURIComponent(devToken)}`, { replace: true })
       } else {
         toast('Registrasi berhasil — cek email Anda untuk verifikasi.', 'success')
-        nav('/login')
+        nav('/verify-email?context=activation')
       }
     } catch (err) {
       toast(errMessage(err), 'error')
@@ -50,41 +50,10 @@ export default function Register() {
     }
   }
 
-  async function verify() {
-    setBusy(true)
-    try {
-      await send('/auth/verify-email', { token: tokenInput.trim() }, 'POST')
-      toast('Email terverifikasi! Silakan masuk.', 'success')
-      nav('/login')
-    } catch (err) {
-      toast(errMessage(err), 'error')
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  if (verifyToken) {
-    return (
-      <AuthShell title="Verifikasi Email">
-        <p className="text-sm text-muted">Masukkan kode verifikasi yang dikirim ke {form.email}.</p>
-        {verifyToken && (
-          <div className="text-xs rounded-lg p-3 bg-warn-soft text-warn break-all">
-            Mode dev — token verifikasi: <code>{verifyToken}</code>
-          </div>
-        )}
-        <form onSubmit={ev => { ev.preventDefault(); verify() }} className="space-y-3">
-          <div>
-            <label className="auth-label" htmlFor="vt">Token verifikasi</label>
-            <input id="vt" className="auth-input" required value={tokenInput}
-              onChange={e => setTokenInput(e.target.value)} placeholder="Kode dari email" />
-          </div>
-          <button type="submit" className="btn-primary flex h-10 w-full items-center justify-center rounded-lg" disabled={busy}>
-            {busy ? 'Memverifikasi…' : 'Verifikasi Email'}
-          </button>
-        </form>
-        <Link to="/login" className="lnk mx-auto block w-fit text-center text-sm text-primary hover:underline">Kembali ke masuk</Link>
-      </AuthShell>
-    )
+  // Kompatibilitas link aktivasi lama. Keberadaan parameter (termasuk ?token=)
+  // memilih verifikasi, bukan menampilkan form pendaftaran kosong.
+  if (searchParams.has('token')) {
+    return <VerifyEmailPage contextOverride="activation" />
   }
 
   return (
@@ -124,7 +93,7 @@ export default function Register() {
               value={form.confirm} onChange={set('confirm')} placeholder="ulangi" />
           </div>
         </div>
-        <button type="submit" className="btn-primary flex h-10 w-full items-center justify-center rounded-lg" disabled={busy}>
+        <button type="submit" className="btn-primary flex h-11 w-full items-center justify-center rounded-lg" disabled={busy}>
           {busy ? 'Mendaftarkan…' : 'Daftar'}
         </button>
       </form>

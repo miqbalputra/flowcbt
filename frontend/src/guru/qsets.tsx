@@ -1,20 +1,21 @@
 // Daftar paket soal (FR-4.1): status, edit/duplikat/arsip/export, tombol baru
 import { useMemo, useState } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from 'react-router-dom'
 import { api } from '@/lib/api'
 import { send } from './rpc'
 import { toast } from '@/components/toast'
 import { ConfirmDialog } from '@/components/modal'
 import {
-  EmptyState, ErrorBox, PageHeader, Panel, SearchBox, SkeletonRows, StatCard, StatusBadge,
+  EmptyState, ErrorBox, LoadMore, PageHeader, Panel, SearchBox, SkeletonRows, StatCard, StatusBadge,
   TableToolbar, Tabs,
 } from './ui'
 import {
   IconBank, IconCheck, IconClipboard, IconClock, IconCopy, IconDownload, IconEdit, IconPlus, IconTrash,
 } from '@/components/icons'
-import { asDict, asList, errMessage, qs, qRows, unwrap, unwrapList } from './types'
+import { asDict, asList, errMessage, fmtDate, qs, unwrap } from './types'
 import { downloadFile } from './files'
+import { useCursorPagination } from './useCursorPagination'
 
 /** "3 menit lalu" — ringkas untuk kartu bank soal. */
 function relTime(v: unknown): string {
@@ -28,7 +29,7 @@ function relTime(v: unknown): string {
   if (h < 24) return `${h} jam lalu`
   const d = Math.floor(h / 24)
   if (d < 30) return `${d} hari lalu`
-  return new Date(t).toLocaleDateString('id-ID', { day: 'numeric', month: 'short', year: 'numeric' })
+  return fmtDate(t)
 }
 
 const STATUS_TABS = [
@@ -46,10 +47,15 @@ export default function Qsets() {
   const [archiving, setArchiving] = useState<{ id: string; title: string } | null>(null)
   const [busy, setBusy] = useState(false)
 
-  const list = useQuery({
-    queryKey: ['question-sets', status, q],
-    queryFn: async () => unwrapList(await api(`/question-sets${qs({ status: status || undefined, q: q || undefined })}`)),
-  })
+  const list = useCursorPagination(
+    ['question-sets', 'list', status, q],
+    cursor => `/question-sets${qs({
+      status: status || undefined,
+      q: q || undefined,
+      limit: 50,
+      cursor: cursor || undefined,
+    })}`,
+  )
 
   function refresh() { void qc.invalidateQueries({ queryKey: ['question-sets'] }) }
 
@@ -106,7 +112,7 @@ export default function Qsets() {
     }
   }
 
-  const rows = qRows(list)
+  const rows = list.rows
   const [sort, setSort] = useState<'updated' | 'title'>('updated')
   const sorted = useMemo(() => {
     const copy = [...rows]
@@ -165,7 +171,19 @@ export default function Qsets() {
         />
       </div>
 
-      <Panel title="Daftar paket soal" icon={<IconBank size={15} />} flush>
+      <Panel
+        title="Daftar paket soal"
+        icon={<IconBank size={15} />}
+        flush
+        footer={list.next ? (
+          <LoadMore
+            count={rows.length}
+            label="paket"
+            busy={list.isFetchingNextPage}
+            onClick={() => void list.fetchNextPage()}
+          />
+        ) : undefined}
+      >
         {/* filter status sebagai tab garis bawah */}
         <div className="px-3 pt-1">
           <Tabs items={STATUS_TABS} value={status} onChange={setStatus} ariaLabel="Filter status paket" />
@@ -200,7 +218,7 @@ export default function Qsets() {
 
         {list.isLoading ? (
           <div className="p-3"><SkeletonRows rows={4} cols={5} /></div>
-        ) : list.isError ? (
+        ) : list.isError && rows.length === 0 ? (
           <div className="p-3"><ErrorBox error={list.error} onRetry={() => list.refetch()} /></div>
         ) : rows.length === 0 ? (
           <EmptyState
@@ -282,6 +300,11 @@ export default function Qsets() {
                 </article>
               )
             })}
+          </div>
+        )}
+        {list.isError && rows.length > 0 && (
+          <div className="border-t border-border p-3">
+            <ErrorBox error={list.error} onRetry={() => void list.refetch()} />
           </div>
         )}
       </Panel>

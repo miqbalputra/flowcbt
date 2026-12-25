@@ -1,0 +1,21 @@
+/*
+ * FlowCBT backup quiesce — least privilege.
+ * Install root:root 0644 sebagai /etc/polkit-1/rules.d/50-flowcbt-backup.rules.
+ * Rule ini TIDAK memberikan sudo, start/stop unit lain, atau akses Docker socket.
+ * Pastikan unit dan /opt/flowcbt/bin/backup-db.sh juga root-owned dan tidak writable
+ * oleh flowcbt; bila tidak, user tersebut dapat mengubah kode yang dijalankan root.
+ */
+polkit.addRule(function(action, subject) {
+    if (action.id !== "org.freedesktop.systemd1.manage-units" ||
+        subject.user !== "flowcbt") {
+        return;
+    }
+
+    var unit = action.lookup("unit");
+    var verb = action.lookup("verb");
+    if (verb === "start" &&
+        (unit === "flowcbt-backup-quiesce-stop.service" ||
+         unit === "flowcbt-backup-quiesce-start.service")) {
+        return polkit.Result.YES;
+    }
+});

@@ -99,13 +99,17 @@ func (m *Module) createTeacher(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	role := "teacher"
+	if err := m.requireWritable(ctx, tenantID); err != nil {
+		httpx.Error(w, err)
+		return
+	}
 
 	tempPwd, err := randomPassword()
 	if err != nil {
 		httpx.Error(w, err)
 		return
 	}
-	hash, err := auth.HashPassword(tempPwd)
+	hash, err := auth.HashPasswordContext(ctx, tempPwd)
 	if err != nil {
 		httpx.Error(w, err)
 		return
@@ -182,6 +186,10 @@ func (m *Module) updateTeacher(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, err)
 		return
 	}
+	if err := m.requireWritable(ctx, tenantID); err != nil {
+		httpx.Error(w, err)
+		return
+	}
 
 	// Validasi class_restriction: semua id harus kelas milik tenant ini.
 	restrictionJSON := ""
@@ -199,13 +207,28 @@ func (m *Module) updateTeacher(w http.ResponseWriter, r *http.Request) {
 			ids = append(ids, cid)
 		}
 		err := m.a.DB.WithTenant(ctx, tenantID, func(tx pgx.Tx) error {
-			for _, cid := range ids {
-				var ok bool
-				if err := tx.QueryRow(ctx, `SELECT true FROM classes WHERE id=$1`, cid).Scan(&ok); err != nil {
-					if errors.Is(err, pgx.ErrNoRows) {
-						return httpx.NewErr(400, "VALIDATION", "Kelas tidak ditemukan: "+cid)
-					}
+			if len(ids) == 0 {
+				return nil
+			}
+			rows, err := tx.Query(ctx, `SELECT id::text FROM classes WHERE id::text=ANY($1::text[])`, ids)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			found := make(map[string]struct{}, len(ids))
+			for rows.Next() {
+				var id string
+				if err := rows.Scan(&id); err != nil {
 					return err
+				}
+				found[id] = struct{}{}
+			}
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			for _, cid := range ids {
+				if _, ok := found[cid]; !ok {
+					return httpx.NewErr(400, "VALIDATION", "Kelas tidak ditemukan: "+cid)
 				}
 			}
 			return nil
@@ -266,6 +289,10 @@ func (m *Module) deleteTeacher(w http.ResponseWriter, r *http.Request) {
 	}
 	if id == actorID {
 		httpx.Error(w, httpx.NewErr(400, "VALIDATION", "Tidak dapat menonaktifkan akun sendiri"))
+		return
+	}
+	if err := m.requireWritable(ctx, tenantID); err != nil {
+		httpx.Error(w, err)
 		return
 	}
 	tag, err := m.a.DB.Admin.Exec(ctx, `

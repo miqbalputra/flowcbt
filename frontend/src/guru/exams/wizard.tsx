@@ -1,21 +1,41 @@
 // Wizard 5 langkah buat ujian (FR-5.1..5.5, §11): Info → Peserta → Jadwal → Aturan → Ringkas+Publish.
 // Tampilan Design System v3: stepper nomor mono + garis, satu Panel per langkah.
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link, useNavigate } from 'react-router-dom'
 import { api } from '@/lib/api'
-import { send } from '../rpc'
 import { toast } from '@/components/toast'
+import { ConfirmDialog } from '@/components/modal'
+import { useAuth } from '@/stores/auth'
 import {
   Callout,
   EmptyState,
   ErrorBox,
+  LoadMore,
   PageHeader,
   Panel,
   SearchBox,
   SkeletonRows,
 } from '../ui'
-import { asDict, copyText, errMessage, fmtDateTime, qs, unwrap, unwrapList, qRows } from '../types'
+import { asDict, copyText, errCode, errMessage, fmtDateTime, qs, unwrap, unwrapList, qRows, type Dict } from '../types'
+import { useCursorPagination } from '../useCursorPagination'
+import {
+  applyExamTemplate,
+  clearWizardState,
+  emptyWizardState,
+  examPayload,
+  EXAM_TEMPLATES,
+  freshExamForm,
+  loadWizardState,
+  matchingQuestionSet,
+  saveWizardState,
+  studentSelectionProblem,
+  verifiedStudentChoices,
+  validateExamForm,
+  type ExamForm,
+  type WizardDone,
+  type WizardState,
+} from './wizardState'
 import {
   IconCalendar,
   IconCheck,
@@ -29,111 +49,128 @@ import {
   IconWarn,
 } from '@/components/icons'
 
-type ExamForm = {
-  name: string
-  question_set_id: string
-  subject_name: string
-  class_ids: string[]
-  student_ids: string[]
-  open_at: string
-  close_at: string
-  duration_minutes: number
-  max_attempts: number
-  score_policy: 'highest' | 'last' | 'average'
-  show_score: boolean
-  close_policy: 'hard' | 'grace'
-  login_mode: 'account' | 'no_account' | 'both'
-  shuffle_questions: boolean
-  shuffle_options: boolean
-  free_navigation: boolean
-  require_all_answered: boolean
-  kkm_score: number
-  // anti-cheat (FR-5.8) — default sesuai tabel PRD
-  anti_cheat_enabled: boolean
-  anti_cheat_tolerance_seconds: number
-  anti_cheat_penalty_points: number
-  anti_cheat_max_penalty: number
-  anti_cheat_flag_threshold: number
-  anti_cheat_auto_submit: boolean
-  anti_cheat_camera: boolean
-}
-
-const DEFAULTS: ExamForm = {
-  name: '', question_set_id: '', subject_name: '',
-  class_ids: [], student_ids: [],
-  open_at: '', close_at: '',
-  duration_minutes: 60, max_attempts: 1, score_policy: 'highest', show_score: true, close_policy: 'grace', login_mode: 'both',
-  shuffle_questions: false, shuffle_options: false, free_navigation: true, require_all_answered: false, kkm_score: 70,
-  anti_cheat_enabled: true, anti_cheat_tolerance_seconds: 3, anti_cheat_penalty_points: 5,
-  anti_cheat_max_penalty: 30, anti_cheat_flag_threshold: 3, anti_cheat_auto_submit: false, anti_cheat_camera: false,
-}
-
 const STEPS = ['Info', 'Peserta', 'Jadwal', 'Aturan', 'Ringkas & Publish']
 const STEP_SHORT = ['Info', 'Peserta', 'Jadwal', 'Aturan', 'Publish']
 const STEP_ICONS = [IconExam, IconStudents, IconCalendar, IconSettings, IconClipboard]
 const LOGIN_MODES = [
   { value: 'account', label: 'Akun (username/NIS + password)' },
-  { value: 'no_account', label: 'Tanpa akun (data diri + kode)' },
+  { value: 'guest', label: 'Tanpa akun (data diri + kode)' },
   { value: 'both', label: 'Keduanya (default)' },
 ]
-const dtLocal = (iso: string) => {
-  const d = new Date(iso)
-  if (isNaN(d.getTime())) return ''
-  const pad = (n: number) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
-}
-const isoFrom = (local: string) => (local ? new Date(local).toISOString() : undefined)
 
 export default function ExamWizard() {
   const nav = useNavigate()
-  const [step, setStep] = useState(0)
-  const [form, setForm] = useState<ExamForm>(DEFAULTS)
+  const { session } = useAuth()
+  const userKey = session?.kind === 'staff' ? session.userId || 'staff' : 'staff'
+  const storageKey = `flowcbt.exam-wizard.v1.${userKey}`
+  const storage = typeof window === 'undefined' ? undefined : window.sessionStorage
+  const [initial] = useState(() => loadWizardState(storage, storageKey))
+  const [step, setStep] = useState(initial.step)
+  const [form, setForm] = useState<ExamForm>(initial.form)
   const [busy, setBusy] = useState(false)
-  const [done, setDone] = useState<{ token: string; code: string } | null>(null)
+  const [done, setDone] = useState<WizardDone | null>(initial.done)
+  const [examId, setExamId] = useState(initial.examId)
+  const [assignmentsSaved, setAssignmentsSaved] = useState(initial.assignmentsSaved)
+  const [idempotencyKey, setIdempotencyKey] = useState(initial.idempotencyKey)
   const [studentSearch, setStudentSearch] = useState('')
   const [stepError, setStepError] = useState('')
+  const [resetOpen, setResetOpen] = useState(false)
+  const submitLock = useRef(false)
+  const locked = Boolean(examId) && !done
 
   const set = <K extends keyof ExamForm>(k: K, v: ExamForm[K]) => setForm(f => ({ ...f, [k]: v }))
+  const snapshot = (): WizardState => ({ form, step, examId, assignmentsSaved, done, idempotencyKey })
+  const persist = (override: Partial<WizardState> = {}) => {
+    saveWizardState(storage, storageKey, { ...snapshot(), ...override })
+  }
 
-  // Peringatan sebelum tutup/reload bila ada isian tahap 1-4 yang belum disimpan
-  const hasInput = !done && JSON.stringify(form) !== JSON.stringify(DEFAULTS)
+  // Simpan form, langkah, ID resource, dan fase operasi di sessionStorage per tab.
+  useEffect(() => { persist() }, [form, step, examId, assignmentsSaved, done, idempotencyKey, storageKey])
+
+  const hasInput = !done && (Boolean(examId) || JSON.stringify(form) !== JSON.stringify(freshExamForm()))
   useEffect(() => {
     if (!hasInput) return
-    const onBeforeUnload = (e: BeforeUnloadEvent) => {
-      e.preventDefault()
-      e.returnValue = 'Ada isian ujian yang belum disimpan — yakin ingin keluar?'
-      return e.returnValue
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault()
+      event.returnValue = 'Progres ujian tersimpan di tab ini — yakin ingin keluar?'
+      return event.returnValue
     }
     window.addEventListener('beforeunload', onBeforeUnload)
     return () => window.removeEventListener('beforeunload', onBeforeUnload)
   }, [hasInput])
 
-  const qsets = useQuery({ queryKey: ['question-sets', 'for-exam'], queryFn: async () => unwrapList(await api('/question-sets?limit=50')) })
-  const classes = useQuery({ queryKey: ['classes', 'picker'], queryFn: async () => unwrapList(await api('/classes?limit=50')) })
-  const students = useQuery({
-    queryKey: ['students', 'picker', studentSearch],
-    queryFn: async () => unwrapList(await api(`/students${qs({ limit: 50, q: studentSearch || undefined })}`)),
-    placeholderData: prev => prev,
+  const qsets = useCursorPagination(
+    ['question-sets', 'for-exam'],
+    cursor => `/question-sets${qs({ limit: 50, cursor: cursor || undefined })}`,
+  )
+  const classes = useQuery({
+    queryKey: ['classes', 'picker'],
+    queryFn: async ({ signal }) => unwrapList(await api('/classes?limit=50', { signal })),
   })
+  const students = useCursorPagination(
+    ['students', 'picker', studentSearch],
+    cursor => `/students${qs({ limit: 50, q: studentSearch || undefined, cursor: cursor || undefined })}`,
+  )
+  const studentRows = useMemo(() => {
+    const byId = new Map<string, Dict>()
+    for (const row of students.rows) {
+      const id = String(row.id ?? '')
+      if (id && !byId.has(id)) byId.set(id, row)
+    }
+    return [...byId.values()]
+  }, [students.rows])
+  const loadedStudentIds = useMemo(() => new Set(
+    studentRows.map(row => String(row.id ?? '')),
+  ), [studentRows])
+  const missingSelectedStudentIds = useMemo(
+    () => form.student_ids.filter(id => !loadedStudentIds.has(id)),
+    [form.student_ids, loadedStudentIds],
+  )
+  const selectedStudentDetails = useQuery<Record<string, Dict>>({
+    queryKey: ['students', 'picker', 'selected', [...missingSelectedStudentIds].sort()],
+    queryFn: async ({ signal }) => {
+      const entries = await Promise.all(missingSelectedStudentIds.map(async id => {
+        const row = unwrap(await api(`/students/${encodeURIComponent(id)}`, { signal }))
+        return [id, row] as const
+      }))
+      return Object.fromEntries(entries)
+    },
+    enabled: missingSelectedStudentIds.length > 0,
+  })
+  const verifiedStudentRows = useMemo(
+    () => verifiedStudentChoices(
+      form.student_ids,
+      studentRows,
+      selectedStudentDetails.data,
+      missingSelectedStudentIds,
+    ),
+    [form.student_ids, missingSelectedStudentIds, selectedStudentDetails.data, studentRows],
+  )
+  const verifiedStudentIds = useMemo(
+    () => verifiedStudentRows.map(row => String(row.id ?? '')),
+    [verifiedStudentRows],
+  )
+  const studentDetailsPending = missingSelectedStudentIds.length > 0 &&
+    (selectedStudentDetails.isLoading || selectedStudentDetails.isFetching)
+  const studentProblem = studentSelectionProblem(form.student_ids, verifiedStudentIds, studentDetailsPending)
 
-  const chosenSet = qRows(qsets).find(r => String(r.id) === form.question_set_id)
+  const loadedChosenSet = qsets.rows.find(row => String(row.id) === form.question_set_id)
+  const selectedQset = useQuery({
+    queryKey: ['question-sets', 'selected', form.question_set_id],
+    queryFn: async ({ signal }) => unwrap(await api(`/question-sets/${encodeURIComponent(form.question_set_id)}`, { signal })),
+    enabled: Boolean(form.question_set_id) && !loadedChosenSet,
+  })
+  // Bahkan bila adapter query menampilkan data sebelumnya, ID yang tidak cocok tidak boleh dieksekusi.
+  const chosenSet = matchingQuestionSet(loadedChosenSet, selectedQset.data, form.question_set_id)
+  const draftProblems = validateExamForm(form, { questionSet: chosenSet, studentProblem })
+  const publishProblems = validateExamForm(form, { publish: true, questionSet: chosenSet, studentProblem })
 
   function stepProblem(): string {
-    if (step === 0) {
-      if (!form.name.trim()) return 'Nama ujian wajib diisi'
-      if (!form.question_set_id) return 'Pilih paket soal dulu'
-    }
-    if (step === 1 && form.class_ids.length === 0 && form.student_ids.length === 0) return 'Pilih minimal satu kelas atau siswa'
-    if (step === 2) {
-      if (!form.open_at || !form.close_at) return 'Isi jadwal buka & tutup'
-      if (new Date(form.close_at) <= new Date(form.open_at)) return 'Tutup harus setelah dibuka'
-      if (form.duration_minutes <= 0) return 'Durasi minimal 1 menit'
-      if (form.max_attempts <= 0) return 'Percobaan minimal 1'
-    }
-    return ''
+    return draftProblems.find(problem => problem.step === step)?.message ?? ''
   }
 
   function next() {
+    if (locked) return
     const problem = stepProblem()
     if (problem) {
       setStepError(problem)
@@ -141,52 +178,116 @@ export default function ExamWizard() {
       return
     }
     setStepError('')
-    setStep(s => Math.min(s + 1, STEPS.length - 1))
+    setStep(value => Math.min(value + 1, STEPS.length - 1))
   }
 
-  // antrean transisi langkah 1→5
+  function goToStep(target: number) {
+    if (busy || locked || target > step) return
+    setStepError('')
+    setStep(target)
+  }
+
+  function resetWizard() {
+    const fresh = emptyWizardState()
+    clearWizardState(storage, storageKey)
+    setForm(fresh.form)
+    setStep(0)
+    setExamId('')
+    setAssignmentsSaved(false)
+    setDone(null)
+    setIdempotencyKey(fresh.idempotencyKey)
+    setStepError('')
+    setResetOpen(false)
+  }
+
+  async function markPublished(id: string) {
+    const current = unwrap(await api(`/exams/${id}`))
+    const nextDone = {
+      token: String(current.token ?? '—'),
+      code: String(current.exam_code ?? '—'),
+    }
+    setDone(nextDone)
+    setStep(STEPS.length - 1)
+    persist({ examId: id, assignmentsSaved: true, done: nextDone })
+  }
+
+  // Retry melanjutkan resource/fase yang sudah tersimpan. Assignment bersifat
+  // REPLACE dan publish yang terlanjur sukses dipulihkan lewat GET, sehingga
+  // retry tidak membuat resource ganda atau menggandakan penugasan.
   async function submit(publish: boolean) {
+    if (submitLock.current) return
+    const problems = locked
+      ? (studentProblem ? [{ step: 1, message: studentProblem }] : [])
+      : validateExamForm(form, { publish, questionSet: chosenSet, studentProblem })
+    if (problems.length > 0) {
+      setStep(problems[0].step)
+      setStepError(problems[0].message)
+      toast(problems[0].message, 'error')
+      return
+    }
+
+    submitLock.current = true
     setBusy(true)
+    setStepError('')
     try {
-      const created = unwrap(await send('/exams', ({
-          name: form.name.trim(),
-          question_set_id: form.question_set_id,
-          subject_name: form.subject_name || undefined,
-          open_at: isoFrom(form.open_at),
-          close_at: isoFrom(form.close_at),
-          duration_minutes: form.duration_minutes,
-          max_attempts: form.max_attempts,
-          score_policy: form.score_policy,
-          show_score: form.show_score,
-          close_policy: form.close_policy,
-          login_mode: form.login_mode,
-          shuffle_questions: form.shuffle_questions,
-          shuffle_options: form.shuffle_options,
-          free_navigation: form.free_navigation,
-          require_all_answered: form.require_all_answered,
-          kkm_score: form.kkm_score,
-          anti_cheat_enabled: form.anti_cheat_enabled,
-          anti_cheat_tolerance_seconds: form.anti_cheat_tolerance_seconds,
-          anti_cheat_penalty_points: form.anti_cheat_penalty_points,
-          anti_cheat_max_penalty: form.anti_cheat_max_penalty,
-          anti_cheat_flag_threshold: form.anti_cheat_flag_threshold,
-          anti_cheat_auto_submit: form.anti_cheat_auto_submit,
-          anti_cheat_camera: form.anti_cheat_camera,
-        }), 'POST'))
-      const examId = String(asDict(created).id ?? '')
-      await send(`/exams/${examId}/assignments`, ({ class_ids: form.class_ids, student_ids: form.student_ids }), 'PUT')
+      let id = examId
+      const payload = examPayload(form)
+      if (!id) {
+        const created = unwrap(await api('/exams', {
+          method: 'POST',
+          body: payload,
+          headers: { 'Idempotency-Key': `exam-create-${idempotencyKey}` },
+          timeoutMs: 30_000,
+        }))
+        id = String(asDict(created).id ?? '')
+        if (!id) throw new Error('Server tidak mengembalikan ID ujian; periksa daftar ujian sebelum mencoba lagi')
+        setExamId(id)
+        persist({ examId: id })
+      }
+
+      if (!assignmentsSaved) {
+        await api(`/exams/${id}/assignments`, {
+          method: 'PUT',
+          body: { class_ids: form.class_ids, student_ids: form.student_ids },
+          headers: { 'Idempotency-Key': `exam-assignments-${idempotencyKey}` },
+          timeoutMs: 30_000,
+        })
+        setAssignmentsSaved(true)
+        persist({ examId: id, assignmentsSaved: true })
+      }
+
       if (!publish) {
+        clearWizardState(storage, storageKey)
         toast('Ujian disimpan sebagai draft', 'success')
-        nav(`/exams/${examId}`)
+        nav(`/exams/${id}`)
         return
       }
-      const pub = unwrap(await api(`/exams/${examId}/publish`, { method: 'POST' }))
-      const pd = asDict(pub)
-      setDone({ token: String(pd.token ?? '—'), code: String(pd.exam_code ?? '—') })
-      toast('Ujian dipublish', 'success')
-    } catch (err) {
-      toast(errMessage(err), 'error')
+
+      try {
+        const published = unwrap(await api(`/exams/${id}/publish`, {
+          method: 'POST',
+          headers: { 'Idempotency-Key': `exam-publish-${idempotencyKey}` },
+          timeoutMs: 30_000,
+        }))
+        const nextDone = {
+          token: String(asDict(published).token ?? '—'),
+          code: String(asDict(published).exam_code ?? '—'),
+        }
+        setDone(nextDone)
+        persist({ examId: id, assignmentsSaved: true, done: nextDone })
+        toast('Ujian diterbitkan', 'success')
+      } catch (error) {
+        if (errCode(error) !== 'ALREADY_PUBLISHED') throw error
+        // Respons publish sebelumnya mungkin hilang di jaringan. Ambil token
+        // dari resource yang memang sudah terbit, jangan publish/create lagi.
+        await markPublished(id)
+        toast('Ujian sudah terbit; data berhasil dipulihkan', 'success')
+      }
+    } catch (error) {
+      setStepError(errMessage(error))
+      toast(errMessage(error), 'error')
     } finally {
+      submitLock.current = false
       setBusy(false)
     }
   }
@@ -210,11 +311,16 @@ export default function ExamWizard() {
         title="Buat Ujian"
         desc="5 langkah singkat: info, peserta, jadwal, aturan, terbitkan."
         icon={<IconExam size={18} />}
-        action={<Link to="/exams" className="btn-ghost">Ke daftar ujian</Link>}
+        action={<Link to="/exams" className="btn-ghost" onClick={() => { if (done) clearWizardState(storage, storageKey) }}>Ke daftar ujian</Link>}
       />
 
       {/* indikator langkah bernomor */}
-      <Panel title="Progres Pembuatan" icon={<IconClipboard size={15} />} bodyClassName="space-y-2.5">
+      <Panel
+        title="Progres Pembuatan"
+        icon={<IconClipboard size={15} />}
+        bodyClassName="space-y-2.5"
+        action={<button type="button" className="btn-quiet btn-sm" disabled={busy} onClick={() => setResetOpen(true)}>Mulai ulang</button>}
+      >
         <ol className="grid grid-cols-5 gap-1.5 sm:gap-2" aria-label="Langkah pembuatan ujian">
           {STEPS.map((label, i) => {
             const active = i === step
@@ -224,8 +330,8 @@ export default function ExamWizard() {
                 <button
                   type="button"
                   aria-current={active ? 'step' : undefined}
-                  onClick={() => { if (i < step) { setStepError(''); setStep(i) } }}
-                  disabled={i > step}
+                  onClick={() => goToStep(i)}
+                  disabled={i > step || busy || locked}
                   className={`flex min-h-11 w-full items-center justify-center gap-1.5 rounded-md border px-1.5 py-1.5 text-left transition-colors sm:justify-start sm:px-2 ${
                     active
                       ? 'border-primary-bg bg-primary-bg text-primary-fg'
@@ -267,6 +373,13 @@ export default function ExamWizard() {
         </p>
       </Panel>
 
+      {hasInput && (
+        <Callout tone="info" title="Progres tersimpan otomatis" icon={<IconCheck size={16} />}>
+          Form dan langkah disimpan di tab ini, sehingga aman dimuat ulang.
+          {locked ? ' Ujian sudah dibuat; tombol final melanjutkan penugasan/publish tanpa membuat duplikat.' : ''}
+        </Callout>
+      )}
+
       {/* pesan masalah langkah aktif (inline, selain toast) */}
       {stepError && (
         <div role="alert">
@@ -280,6 +393,31 @@ export default function ExamWizard() {
       {step === 0 && (
         <Panel title="Info Ujian" icon={<StepIcon size={15} />} bodyClassName="space-y-3">
           {qsets.isError && <ErrorBox error={qsets.error} onRetry={() => void qsets.refetch()} />}
+          {selectedQset.isError && <ErrorBox error={selectedQset.error} onRetry={() => void selectedQset.refetch()} />}
+          {!locked && (
+            <div className="rounded-md border border-border bg-canvas p-2.5">
+              <div className="mb-2 flex flex-wrap items-baseline justify-between gap-x-2 gap-y-1">
+                <span className="text-xs font-semibold">Mulai dari template</span>
+                <span className="hint">Preset mengisi pengaturan awal; nama, jadwal, dan peserta tetap bisa diubah.</span>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {EXAM_TEMPLATES.map(template => (
+                  <button
+                    key={template.id}
+                    type="button"
+                    onClick={() => {
+                      setForm(formValue => applyExamTemplate(formValue, template.id))
+                      toast(`Template ${template.label} diterapkan`, 'success')
+                    }}
+                    className="flex min-h-11 flex-col items-start rounded-md border border-border bg-surface px-2.5 py-1.5 text-left transition-colors hover:border-primary hover:bg-primary-soft/40"
+                  >
+                    <span className="text-[12.5px] font-semibold leading-tight">{template.label}</span>
+                    <span className="text-[11px] leading-snug text-muted">{template.desc}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
           <div className="grid gap-3 lg:grid-cols-2">
             <div>
               <label className="label" htmlFor="ex-name">Nama ujian</label>
@@ -294,7 +432,7 @@ export default function ExamWizard() {
             </div>
             <div>
               <label className="label" htmlFor="ex-qs">Paket soal (draft/published)</label>
-              {qsets.isLoading ? (
+              {qsets.isLoading || selectedQset.isLoading ? (
                 <div className="skeleton h-11 w-full" />
               ) : (
                 <select
@@ -302,7 +440,7 @@ export default function ExamWizard() {
                   className="input"
                   value={form.question_set_id}
                   onChange={e => {
-                    const q = qRows(qsets).find(r => String(r.id) === e.target.value)
+                    const q = qsets.rows.find(r => String(r.id) === e.target.value)
                     setForm(f => ({
                       ...f,
                       question_set_id: e.target.value,
@@ -311,19 +449,34 @@ export default function ExamWizard() {
                   }}
                 >
                   <option value="">— pilih paket —</option>
-                  {qRows(qsets).filter(r => r.status !== 'archived').map((r, i) => (
+                  {chosenSet && !loadedChosenSet && (
+                    <option value={String(chosenSet.id ?? form.question_set_id)}>
+                      [{String(chosenSet.status ?? '?')}] {String(chosenSet.title ?? '')} · {String(chosenSet.subject_name ?? '')}
+                    </option>
+                  )}
+                  {qsets.rows.filter(r => r.status !== 'archived').map((r, i) => (
                     <option key={r.id ?? i} value={String(r.id ?? '')}>
                       [{String(r.status ?? '?')}] {String(r.title ?? '')} · {String(r.subject_name ?? '')}
                     </option>
                   ))}
                 </select>
               )}
+              {qsets.next && (
+                <div className="mt-2">
+                  <LoadMore
+                    count={qsets.rows.length}
+                    label="paket"
+                    busy={qsets.isFetchingNextPage}
+                    onClick={() => void qsets.fetchNextPage()}
+                  />
+                </div>
+              )}
               <p className="hint mt-1">Paket menentukan butir soal, kunci, dan total poin.</p>
             </div>
           </div>
           {chosenSet && (
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-md border border-border bg-canvas px-2.5 py-2 text-xs text-muted">
-              <span><span className="mono font-semibold text-text">{String(chosenSet.questions_count ?? 0)}</span> soal</span>
+              <span><span className="mono font-semibold text-text">{String(chosenSet.question_count ?? chosenSet.questions_count ?? 0)}</span> soal</span>
               <span aria-hidden>·</span>
               <span>kode <span className="mono font-semibold text-text">{String(chosenSet.exam_code ?? '—')}</span></span>
             </div>
@@ -381,20 +534,48 @@ export default function ExamWizard() {
                 value={studentSearch}
                 onChange={setStudentSearch}
               />
+              {selectedStudentDetails.isError && (
+                <ErrorBox error={selectedStudentDetails.error} onRetry={() => void selectedStudentDetails.refetch()} />
+              )}
+              {missingSelectedStudentIds.length > 0 && (
+                <div className="space-y-1.5 rounded-md border border-border bg-canvas p-2" aria-label="Siswa terpilih dari halaman atau filter lain">
+                  <p className="text-xs font-semibold text-text">Pilihan dari halaman/filter lain</p>
+                  {missingSelectedStudentIds.map(id => {
+                    const selected = verifiedStudentRows.find(row => String(row.id ?? '') === id)
+                    const name = selected ? String(selected.full_name ?? selected.name ?? '') : ''
+                    return (
+                      <div key={id} className="flex min-h-11 items-center gap-2 rounded border border-border bg-surface px-2.5 text-sm">
+                        <span className="min-w-0 flex-1 truncate">
+                          {selected ? name : `ID ${id} — ${studentDetailsPending ? 'memverifikasi…' : 'belum terverifikasi'}`}
+                        </span>
+                        {selected && <span className="shrink-0 text-xs text-muted">{String(selected.class_name ?? '')}</span>}
+                        <button
+                          type="button"
+                          className="btn-quiet min-h-11 shrink-0"
+                          aria-label={`Hapus siswa ${name || id}`}
+                          onClick={() => set('student_ids', form.student_ids.filter(value => value !== id))}
+                        >
+                          Hapus
+                        </button>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
               {students.isLoading ? (
                 <SkeletonRows rows={3} cols={2} />
               ) : students.isError ? (
                 <ErrorBox error={students.error} onRetry={() => void students.refetch()} />
-              ) : qRows(students).length === 0 ? (
+              ) : studentRows.length === 0 ? (
                 <EmptyState icon={<IconStudents size={20} />} title="Tidak ada hasil." />
               ) : (
                 <div className="max-h-64 space-y-1.5 overflow-y-auto pr-0.5">
-                  {qRows(students).map((s, i) => {
+                  {studentRows.map(s => {
                     const sid = String(s.id ?? '')
                     const checked = form.student_ids.includes(sid)
                     return (
                       <label
-                        key={sid || i}
+                        key={sid}
                         className={`flex min-h-11 cursor-pointer items-center gap-2 rounded-md border px-2.5 text-sm ${
                           checked ? 'border-primary bg-primary-soft' : 'border-border bg-surface'
                         }`}
@@ -403,7 +584,9 @@ export default function ExamWizard() {
                           type="checkbox"
                           className="shrink-0"
                           checked={checked}
-                          onChange={e => set('student_ids', e.target.checked ? [...form.student_ids, sid] : form.student_ids.filter(x => x !== sid))}
+                          onChange={e => set('student_ids', e.target.checked
+                            ? [...form.student_ids.filter(id => id !== sid), sid]
+                            : form.student_ids.filter(x => x !== sid))}
                         />
                         <span className="min-w-0 flex-1 truncate">{String(s.full_name ?? s.name ?? '—')}</span>
                         <span className="shrink-0 text-xs text-muted">{String(s.class_name ?? '')}</span>
@@ -412,10 +595,21 @@ export default function ExamWizard() {
                   })}
                 </div>
               )}
+              {students.next && (
+                <LoadMore
+                  count={studentRows.length}
+                  label="siswa"
+                  busy={students.isFetchingNextPage}
+                  onClick={() => void students.fetchNextPage()}
+                />
+              )}
               <p className="hint">
                 Terpilih: <span className="mono font-semibold text-text">{form.class_ids.length}</span> kelas ·{' '}
                 <span className="mono font-semibold text-text">{form.student_ids.length}</span> siswa
               </p>
+              {form.login_mode === 'guest' && (
+                <p className="hint mt-1">Mode tanpa akun tidak memerlukan penugasan; daftar ini boleh dikosongkan.</p>
+              )}
             </div>
           </Panel>
         </div>
@@ -487,7 +681,7 @@ export default function ExamWizard() {
                 >
                   <option value="highest">Nilai tertinggi</option>
                   <option value="last">Nilai terakhir</option>
-                  <option value="average">Rata-rata</option>
+                  <option value="avg">Rata-rata</option>
                 </select>
               </div>
             </div>
@@ -500,7 +694,7 @@ export default function ExamWizard() {
                 onChange={e => set('close_policy', e.target.value as ExamForm['close_policy'])}
               >
                 <option value="grace">Grace — biarkan habis durasi walau telat dikit</option>
-                <option value="hard">Hard close — dipotong di close_at</option>
+                <option value="hard_close">Hard close — dipotong di close_at</option>
               </select>
             </div>
             <div>
@@ -654,15 +848,41 @@ export default function ExamWizard() {
           icon={<StepIcon size={15} />}
           footer={
             <div className="flex flex-col gap-2 sm:flex-row sm:justify-end">
-              <button type="button" className="btn-ghost" disabled={busy} onClick={() => void submit(false)}>
+              <button
+                type="button"
+                className="btn-ghost"
+                disabled={busy || (!locked && draftProblems.length > 0)}
+                onClick={() => void submit(false)}
+              >
                 Simpan Draft
               </button>
-              <button type="button" className="btn-primary" disabled={busy} onClick={() => void submit(true)}>
-                {busy ? 'Membuat…' : 'Buat & Publish'}
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={busy || (!locked && publishProblems.length > 0)}
+                onClick={() => void submit(true)}
+              >
+                {busy ? 'Memproses…' : locked ? 'Lanjutkan Publish' : 'Buat & Publish'}
               </button>
             </div>
           }
         >
+          {locked ? (
+            <Callout tone="info" title="Siap melanjutkan penyimpanan">
+              ID ujian dan fase terakhir tersimpan. Retry memakai ID yang sama; penugasan bersifat replace dan publish yang sudah berhasil akan dipulihkan.
+            </Callout>
+          ) : publishProblems.length > 0 ? (
+            <div role="alert">
+              <Callout tone="warn" title="Belum siap diterbitkan" icon={<IconWarn size={16} />}>
+                <ul className="list-disc space-y-1 pl-5">
+                  {publishProblems.map(problem => <li key={`${problem.step}-${problem.message}`}>{problem.message}</li>)}
+                </ul>
+                <button type="button" className="btn-ghost btn-sm mt-2" onClick={() => goToStep(publishProblems[0].step)}>
+                  Buka langkah {publishProblems[0].step + 1}
+                </button>
+              </Callout>
+            </div>
+          ) : null}
           <dl className="grid gap-x-4 gap-y-3 sm:grid-cols-2 lg:grid-cols-3">
             <div className="min-w-0">
               <dt className="section-label">Nama</dt>
@@ -671,7 +891,7 @@ export default function ExamWizard() {
             <div className="min-w-0">
               <dt className="section-label">Paket soal</dt>
               <dd className="mt-0.5 break-words text-sm font-semibold">
-                {String(qRows(qsets).find(r => String(r.id) === form.question_set_id)?.title ?? '—')}
+                {String(chosenSet?.title ?? '—')}
               </dd>
             </div>
             <div className="min-w-0">
@@ -731,7 +951,7 @@ export default function ExamWizard() {
             >
               <IconCopy size={14} /> Salin pesan WA
             </button>
-            <button type="button" className="btn-primary sm:flex-1" onClick={() => nav('/exams')}>
+            <button type="button" className="btn-primary sm:flex-1" onClick={() => { clearWizardState(storage, storageKey); nav('/exams') }}>
               Ke daftar ujian
             </button>
           </div>
@@ -742,7 +962,7 @@ export default function ExamWizard() {
       {!done && (
         <div className="flex flex-col-reverse gap-2 sm:flex-row sm:items-center sm:justify-between">
           {step > 0 ? (
-            <button type="button" className="btn-ghost" onClick={() => setStep(s => s - 1)} disabled={busy}>
+            <button type="button" className="btn-ghost" onClick={() => goToStep(step - 1)} disabled={busy || locked}>
               <IconLeft size={15} /> Kembali
             </button>
           ) : (
@@ -753,7 +973,7 @@ export default function ExamWizard() {
               type="button"
               className="btn-primary"
               onClick={next}
-              disabled={busy || (step === 0 && qsets.isLoading)}
+              disabled={busy || locked || (step === 0 && (qsets.isLoading || selectedQset.isLoading))}
             >
               {step === 0 ? 'Lanjut ke Peserta' : 'Lanjut'} <IconRight size={15} />
             </button>
@@ -762,6 +982,16 @@ export default function ExamWizard() {
           )}
         </div>
       )}
+
+      <ConfirmDialog
+        open={resetOpen}
+        title="Mulai wizard dari awal?"
+        message="Form dan progres di tab ini akan dihapus. Ujian yang sudah dibuat di server tidak dihapus; periksa daftar ujian bila perlu."
+        confirmLabel="Ya, mulai dari awal"
+        danger
+        onConfirm={resetWizard}
+        onClose={() => setResetOpen(false)}
+      />
     </div>
   )
 }

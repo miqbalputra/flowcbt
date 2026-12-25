@@ -18,6 +18,7 @@ import {
   TableToolbar,
 } from '../ui'
 import { renderRich } from '@/lib/sanitize'
+import { RichContent } from '@/components/RichContent'
 import { toast } from '@/components/toast'
 import { Modal } from '@/components/modal'
 import { asList, asDict, attemptStatus, errMessage, fmtDateTime } from '../types'
@@ -268,9 +269,10 @@ export default function GradingPage() {
                     <span className="mono text-xs text-muted">maks {maxPoints} poin</span>
                   </div>
                   <div className="space-y-2.5 p-3">
-                    <div
+                    <RichContent
+                      scope="staff"
                       className="rich-text break-words text-sm"
-                      dangerouslySetInnerHTML={{ __html: renderRich(String(q.body ?? '')) }}
+                      html={renderRich(String(q.body ?? ''))}
                     />
                     <div>
                       <div className="section-label mb-1">Jawaban siswa</div>

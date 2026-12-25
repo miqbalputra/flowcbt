@@ -6,7 +6,7 @@ import { useEffect, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { api } from '@/lib/api'
 import { EmptyState, PageHeader, Panel, SearchBox, SkeletonRows, TableToolbar } from './ui'
-import { asDict, asList, errMessage, qs, unwrap } from './types'
+import { asDict, asList, errMessage, fmtDate, fmtTime, qs, unwrap, wibInputToIso } from './types'
 import { IconHistory } from '@/components/icons'
 import { toast } from '@/components/toast'
 
@@ -39,11 +39,9 @@ const ROLE_LABEL: Record<string, string> = {
 
 /** "25 Nov 2026 · 04.58" — ringkas satu baris */
 function fmtWaktu(s: string): string {
-  const d = new Date(s)
-  if (isNaN(d.getTime())) return '—'
-  const tgl = d.toLocaleDateString('id-ID', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'Asia/Jakarta' })
-  const jam = d.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Jakarta' }).replace(':', '.')
-  return `${tgl} · ${jam}`
+  const date = fmtDate(s)
+  const time = fmtTime(s)
+  return date === '—' || time === '—' ? '—' : `${date} · ${time.replace(':', '.')}`
 }
 
 export default function AuditLog() {
@@ -66,8 +64,8 @@ export default function AuditLog() {
       const params: Record<string, unknown> = { limit: 50 }
       if (action) params.action = action
       if (q.trim()) params.q = q.trim()
-      if (from) params.from = new Date(from + 'T00:00:00').toISOString()
-      if (to) params.to = new Date(to + 'T23:59:59').toISOString()
+      if (from) params.from = wibInputToIso(from + 'T00:00:00')
+      if (to) params.to = wibInputToIso(to + 'T23:59:59')
       if (cursor) params.cursor = cursor
       const res = unwrap(await api('/audit-logs' + qs(params)))
       const d = asDict(res)

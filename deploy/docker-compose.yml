@@ -1,21 +1,45 @@
+# Hanya untuk development lokal. Jangan pakai password default ini di production;
+# production memakai secret manager/EnvironmentFile dengan permission 0600.
 services:
   postgres:
     image: postgres:16-alpine
+    # watchdog.sh dan default BACKUP_CONTAINER sama-sama mengharapkan nama ini.
+    container_name: flowcbt-pg
+    # POSTGRES_USER pada image resmi adalah bootstrap superuser untuk development.
+    # Jangan tiru untuk production: provision admin/app eksplisit sesuai kontrak
+    # bootstrap dan isi DATABASE_APP_URL dengan secret acak non-default; nilai
+    # legacy app_user_dev ditolak oleh role_bootstrap.go terbaru.
     environment:
-      POSTGRES_USER: flowcbt
-      POSTGRES_PASSWORD: flowcbt_dev
-      POSTGRES_DB: flowcbt
-    ports: ["127.0.0.1:5433:5432"]
-    volumes: ["pgdata:/var/lib/postgresql/data"]
+      # Selaraskan identity dengan default BACKUP_DB_USER/BACKUP_DB_NAME pada
+      # backup-db.sh/restore-db.sh; override harus dilakukan secara konsisten.
+      POSTGRES_USER: ${BACKUP_DB_USER:-flowcbt}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-flowcbt_dev}
+      POSTGRES_DB: ${BACKUP_DB_NAME:-flowcbt}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5433}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U flowcbt"]
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
       interval: 5s
       timeout: 3s
       retries: 10
+      start_period: 5s
+    security_opt:
+      - no-new-privileges:true
 
   redis:
     image: redis:7-alpine
-    ports: ["127.0.0.1:6380:6379"]
+    command: ["redis-server", "--protected-mode", "yes", "--appendonly", "no", "--save", ""]
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6380}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    security_opt:
+      - no-new-privileges:true
 
 volumes:
   pgdata:

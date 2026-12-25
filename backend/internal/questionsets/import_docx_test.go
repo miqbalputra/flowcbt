@@ -3,8 +3,14 @@ package questionsets
 import (
 	"archive/zip"
 	"bytes"
+	"net/http"
 	"strings"
 	"testing"
+
+	"flowcbt/backend/internal/app"
+	"flowcbt/backend/internal/config"
+
+	"github.com/go-chi/chi/v5"
 )
 
 func buildDocx(t *testing.T, bodyXML string) []byte {
@@ -97,5 +103,24 @@ func TestDocxToTemplateRowsPGKompleks(t *testing.T) {
 func TestDocxParagraphsInvalid(t *testing.T) {
 	if _, err := docxParagraphs([]byte("bukan zip")); err == nil {
 		t.Fatal("harus error untuk bukan zip")
+	}
+}
+
+func TestImportDocxRouteRegistered(t *testing.T) {
+	module := Init(&app.App{Cfg: &config.Config{JWTSecret: "test"}})
+	router := chi.NewRouter()
+	module.Routes(router)
+	found := false
+	err := chi.Walk(router, func(method, route string, handler http.Handler, middlewares ...func(http.Handler) http.Handler) error {
+		if method == http.MethodPost && route == "/question-sets/import/docx" {
+			found = true
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !found {
+		t.Fatal("POST /question-sets/import/docx tidak terdaftar")
 	}
 }

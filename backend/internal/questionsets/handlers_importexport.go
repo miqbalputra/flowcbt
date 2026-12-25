@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"io"
 	"mime/multipart"
 	"net/http"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -69,7 +71,7 @@ func (m *Module) importTemplate(w http.ResponseWriter, _ *http.Request) {
 	sheet := f.GetSheetName(0)
 	cell := func(row, col int, val string) {
 		name, _ := excelize.ColumnNumberToName(col)
-		_ = f.SetCellValue(sheet, name+strconv.Itoa(row), val)
+		_ = f.SetCellValue(sheet, name+strconv.Itoa(row), httpx.SpreadsheetSafe(val))
 	}
 	for i, h := range templateHeader {
 		cell(1, i+1, h)
@@ -100,7 +102,20 @@ func (m *Module) importSets(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	tf, err := readTemplateFile(r)
+	maxBytes := m.a.Cfg.UploadMaxBytes
+	if maxBytes <= 0 {
+		maxBytes = maxUploadBytes
+	}
+	maxMemory := m.a.Cfg.UploadMultipartMemoryBytes
+	if maxMemory <= 0 {
+		maxMemory = 1 << 20
+	}
+	maxRows := m.a.Cfg.ImportMaxRows
+	if maxRows <= 0 || maxRows > 1000 {
+		maxRows = 1000
+	}
+	defer httpx.CleanupMultipart(r)
+	tf, err := readTemplateFileWithLimits(w, r, maxBytes, maxMemory, maxRows)
 	if err != nil {
 		httpx.Error(w, err)
 		return
@@ -239,34 +254,40 @@ func (m *Module) importSets(w http.ResponseWriter, r *http.Request) {
 		"file": tf.Filename, "errors_per_line": lineErrs}})
 }
 
-// readTemplateFile membaca multipart "file" (xlsx, ≤20MB) → baris sheet pertama.
+// readTemplateFile mempertahankan wrapper lama dengan default yang aman.
 func readTemplateFile(r *http.Request) (*templateFile, error) {
-	r.Body = http.MaxBytesReader(nil, r.Body, 21<<20)
-	if err := r.ParseMultipartForm(21 << 20); err != nil {
-		return nil, httpx.NewErr(http.StatusBadRequest, "VALIDATION", "Form-data unggahan terlalu besar / tidak valid")
+	return readTemplateFileWithLimits(nil, r, maxUploadBytes, 1<<20, 1000)
+}
+
+// readTemplateFileWithLimits melakukan spool bounded lalu membaca XLSX per baris.
+func readTemplateFileWithLimits(w http.ResponseWriter, r *http.Request, maxBytes, maxMemory int64, maxRows int) (*templateFile, error) {
+	if err := httpx.ParseMultipartForm(w, r, maxBytes, maxMemory); err != nil {
+		return nil, err
 	}
 	file, header, err := r.FormFile("file")
 	if err != nil {
 		return nil, httpx.NewErr(http.StatusBadRequest, "VALIDATION", "Berkas 'file' tidak ada pada form-data")
 	}
-	fx, err := excelize.OpenReader(file)
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			_ = file.Close()
+		}
+	}()
+	tmp, err := httpx.SpoolUpload(file, maxBytes, "flowcbt-questions-*.xlsx")
 	if err != nil {
-		file.Close()
-		return nil, httpx.NewErr(http.StatusBadRequest, "VALIDATION", "Bukan berkas .xlsx yang valid")
+		return nil, err
 	}
-	sheet := "Sheet1"
-	if names := fx.GetSheetList(); len(names) > 0 {
-		sheet = names[0]
-	}
-	rows, err := fx.GetRows(sheet)
+	defer httpx.CleanupTempFile(tmp)
+	rows, err := httpx.ReadXLSXRows(tmp.Name(), maxBytes, httpx.DefaultMaxOfficeUncompressedBytes, maxRows)
 	if err != nil {
-		file.Close()
-		return nil, httpx.NewErr(http.StatusBadRequest, "VALIDATION", "Sheet pertama tidak bisa dibaca")
+		return nil, httpx.NormalizeOfficeError(err)
 	}
 	name := "import.xlsx"
 	if header != nil && header.Filename != "" {
 		name = header.Filename
 	}
+	succeeded = true
 	return &templateFile{File: file, Filename: name, Rows: rows}, nil
 }
 
@@ -464,6 +485,7 @@ type exportQuestion struct {
 	typ, body, options, key, scoring, explanation string
 	points                                        float64
 	stimID                                        *string
+	stimTitle                                     string
 }
 
 // GET /question-sets/{id}/export — xlsx terisi (format = template) + kunci.
@@ -473,84 +495,114 @@ func (m *Module) exportSet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	setID := chiSetID(r)
+	workbook := excelize.NewFile()
+	closed := false
+	defer func() {
+		if !closed {
+			_ = workbook.Close()
+		}
+	}()
+	sheet := workbook.GetSheetName(0)
+	stream, err := workbook.NewStreamWriter(sheet)
+	if err != nil {
+		httpx.Error(w, err)
+		return
+	}
+	if err := stream.SetColWidth(1, len(templateHeader), 26); err != nil {
+		httpx.Error(w, err)
+		return
+	}
+	header := make([]interface{}, len(templateHeader))
+	for i, value := range templateHeader {
+		header[i] = httpx.SpreadsheetSafe(value)
+	}
+	if err := stream.SetRow("A1", header); err != nil {
+		httpx.Error(w, err)
+		return
+	}
+
 	var examCode string
-	var rows []exportQuestion
-	stimTitles := map[string]string{}
-	err := m.a.DB.WithTenant(r.Context(), tenantID, func(tx pgx.Tx) error {
-		if err := tx.QueryRow(r.Context(),
-			`SELECT exam_code FROM question_sets WHERE id=$1`, setID).Scan(&examCode); err != nil {
+	rowNumber := 1
+	err = m.a.DB.WithTenant(r.Context(), tenantID, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(r.Context(), `SELECT exam_code FROM question_sets WHERE id=$1`, setID).Scan(&examCode); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return httpx.ErrNotFound
 			}
 			return err
 		}
 		qRows, err := tx.Query(r.Context(), `
-			SELECT type, body, options::text, answer_key::text, points, scoring_mode, explanation, stimulus_id
-			FROM questions WHERE question_set_id=$1 AND set_version_id IS NULL ORDER BY order_no`, setID)
+			SELECT q.type, q.body, q.options::text, q.answer_key::text, q.points, q.scoring_mode,
+			       q.explanation, q.stimulus_id, COALESCE(s.title,'')
+			FROM questions q LEFT JOIN stimuli s ON s.id=q.stimulus_id
+			WHERE q.question_set_id=$1 AND q.set_version_id IS NULL ORDER BY q.order_no`, setID)
 		if err != nil {
 			return err
 		}
 		defer qRows.Close()
-		rows = []exportQuestion{}
 		for qRows.Next() {
-			var (
-				q   exportQuestion
-				opt map[string]any
-			)
-			if err := qRows.Scan(&q.typ, &q.body, &opt, &q.key, &q.points, &q.scoring,
-				&q.explanation, &q.stimID); err != nil {
+			var q exportQuestion
+			if err := qRows.Scan(&q.typ, &q.body, &q.options, &q.key, &q.points, &q.scoring,
+				&q.explanation, &q.stimID, &q.stimTitle); err != nil {
 				return err
 			}
-			q.options = jsonRaw(opt)
-			rows = append(rows, q)
-		}
-		if err := qRows.Err(); err != nil {
-			return err
-		}
-		rows2, err := tx.Query(r.Context(), `SELECT id::text, title FROM stimuli WHERE question_set_id=$1`, setID)
-		if err != nil {
-			return err
-		}
-		defer rows2.Close()
-		for rows2.Next() {
-			var sid, title string
-			if err := rows2.Scan(&sid, &title); err != nil {
+			rowNumber++
+			cell, err := excelize.CoordinatesToCellName(1, rowNumber)
+			if err != nil {
 				return err
 			}
-			stimTitles[sid] = title
+			if err := stream.SetRow(cell, questionStreamRow(q, nil)); err != nil {
+				return err
+			}
 		}
-		return rows2.Err()
+		return qRows.Err()
 	})
 	if err != nil {
 		httpx.Error(w, err)
 		return
 	}
-	f := excelize.NewFile()
-	sheet := f.GetSheetName(0)
-	for i, h := range templateHeader {
-		col, _ := excelize.ColumnNumberToName(i + 1)
-		_ = f.SetCellValue(sheet, col+"1", h)
+	if err := stream.Flush(); err != nil {
+		httpx.Error(w, err)
+		return
 	}
-	for i, q := range rows {
-		writeQuestionRow(f, sheet, i+2, q, stimTitles)
-	}
-	_ = f.SetColWidth(sheet, "A", "L", 26)
-	writeXLSX(w, f, examCode+".xlsx")
+	writeXLSX(w, workbook, examCode+".xlsx")
+	closed = true // writeXLSX selalu menutup workbook pada setiap jalur.
 }
 
 // writeQuestionRow menulis satu soal ke baris xlsx sesuai format template.
 func writeQuestionRow(f *excelize.File, sheet string, rowNo int, q exportQuestion, stimTitles map[string]string) {
-	cell := func(col int, val string) {
+	writeQuestionCells(func(col int, val string) {
 		if val == "" {
 			return
 		}
 		name, _ := excelize.ColumnNumberToName(col)
-		_ = f.SetCellValue(sheet, name+strconv.Itoa(rowNo), val)
+		_ = f.SetCellValue(sheet, name+strconv.Itoa(rowNo), httpx.SpreadsheetSafe(val))
+	}, q, stimTitles)
+}
+
+func questionStreamRow(q exportQuestion, stimTitles map[string]string) []interface{} {
+	values := make([]string, len(templateHeader))
+	writeQuestionCells(func(col int, val string) {
+		if val == "" || col < 1 || col > len(values) {
+			return
+		}
+		values[col-1] = httpx.SpreadsheetSafe(val)
+	}, q, stimTitles)
+	out := make([]interface{}, len(values))
+	for i, value := range values {
+		out[i] = value
 	}
+	return out
+}
+
+func writeQuestionCells(cell func(col int, val string), q exportQuestion, stimTitles map[string]string) {
 	cell(1, typeToTemplate[q.typ])
 	cell(2, htmlToText(q.body))
 	if q.stimID != nil {
-		cell(3, stimTitles[*q.stimID])
+		title := q.stimTitle
+		if title == "" {
+			title = stimTitles[*q.stimID]
+		}
+		cell(3, title)
 	}
 	var orderOptions []questionOption
 	var mcqKey answerMCQ
@@ -601,6 +653,9 @@ func writeQuestionRow(f *excelize.File, sheet string, rowNo int, q exportQuestio
 			cell(9, rubricKey.Rubric)
 		}
 	}
+	if q.points > 0 {
+		cell(10, formatPoints(q.points))
+	}
 	if q.scoring == modePartial {
 		cell(11, modePartial)
 	} else {
@@ -625,17 +680,51 @@ func htmlToText(s string) string {
 	return html.UnescapeString(strings.TrimSpace(stripTags.ReplaceAllString(s, "")))
 }
 
-// writeXLSX menuliskan workbook ke respons sebagai unduhan .xlsx.
+// writeXLSX menuliskan workbook melalui temporary file, bukan WriteToBuffer.
+// File workbook ditutup pada semua jalur agar temporary file excelize ikut bersih.
 func writeXLSX(w http.ResponseWriter, f *excelize.File, filename string) {
-	buf, err := f.WriteToBuffer()
+	closed := false
+	defer func() {
+		if !closed {
+			_ = f.Close()
+		}
+	}()
+	tmp, err := os.CreateTemp("", "flowcbt-questions-export-*.xlsx")
 	if err != nil {
 		httpx.Error(w, err)
 		return
 	}
-	w.Header().Set("Content-Type",
-		"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+	defer httpx.CleanupTempFile(tmp)
+	if err := f.Write(tmp); err != nil {
+		httpx.Error(w, err)
+		return
+	}
+	if err := f.Close(); err != nil {
+		httpx.Error(w, err)
+		return
+	}
+	closed = true
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		httpx.Error(w, err)
+		return
+	}
+	filename = strings.Map(func(r rune) rune {
+		if r == '"' || r == '\\' || r == '\r' || r == '\n' {
+			return -1
+		}
+		return r
+	}, filename)
+	if filename == "" {
+		filename = "export.xlsx"
+	}
+	w.Header().Set("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 	w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
-	_, _ = w.Write(buf.Bytes())
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if stat, err := tmp.Stat(); err == nil {
+		w.Header().Set("Content-Length", strconv.FormatInt(stat.Size(), 10))
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.Copy(w, tmp)
 }
 
 // jsonRaw merekam nilai menjadi string JSON utk kolom JSONB (kosong → '{}').

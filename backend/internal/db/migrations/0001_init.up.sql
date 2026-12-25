@@ -431,15 +431,7 @@ BEGIN
 END $$;
 
 -- ============ ROLE APLIKASI (RLS-enforced) ============
-DO $$ BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='flowcbt_app') THEN
-    CREATE ROLE flowcbt_app LOGIN PASSWORD 'app_user_dev';
-  END IF;
-END $$;
-GRANT USAGE ON SCHEMA public TO flowcbt_app;
-GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO flowcbt_app;
-GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO flowcbt_app;
-ALTER DEFAULT PRIVILEGES IN SCHEMA public
-  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO flowcbt_app;
-ALTER DEFAULT PRIVILEGES IN SCHEMA public
-  GRANT USAGE, SELECT ON SEQUENCES TO flowcbt_app;
+-- flowcbt_app dibuat oleh bootstrap admin-only sebelum file migrasi dijalankan.
+-- Hak akses dipasang ulang setelah seluruh migrasi oleh package db. Password,
+-- hak luas pada seluruh tabel, dan default privileges tidak boleh ditaruh di
+-- migration agar fresh DB maupun upgrade tidak memakai kredensial publik.

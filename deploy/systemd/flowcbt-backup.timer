@@ -2,8 +2,11 @@
 Description=Jalankan backup FlowCBT tiap hari 02:30
 
 [Timer]
+Unit=flowcbt-backup.service
 OnCalendar=*-*-* 02:30:00
 Persistent=true
+AccuracySec=1min
+RandomizedDelaySec=30
 
 [Install]
 WantedBy=timers.target

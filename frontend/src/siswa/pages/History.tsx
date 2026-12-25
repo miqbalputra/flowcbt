@@ -4,7 +4,7 @@ import { Link } from 'react-router-dom'
 import { SiswaLayout, Panel, EmptyState } from '../components/SiswaLayout'
 import { fmtDateTime } from '../types'
 import { IconChart2, IconSearch, IconTrophy, IconAlertCircle } from '@/components/icons'
-import { api } from '@/lib/api'
+import { studentRequest } from '../lib/session'
 
 interface HistoryItem {
   id: string
@@ -24,7 +24,7 @@ export default function History() {
   const load = useCallback(() => {
     setLoading(true)
     setError('')
-    api<HistoryItem[]>('/student/me/history')
+    studentRequest<HistoryItem[]>('/student/me/history')
       .then(r => {
         const raw = (r as unknown as { data?: unknown })?.data ?? r
         setItems(

@@ -38,12 +38,18 @@ func mountModules(a *app.App, r chi.Router) {
 func logger(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
+		reqID := middleware.GetReqID(r.Context())
+		if reqID != "" {
+			// ID yang sama dengan log server dikembalikan ke klien agar laporan
+			// pengguna dapat dikorelasikan tanpa membuka detail internal.
+			w.Header().Set("X-Request-Id", reqID)
+		}
 		ww := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
 		next.ServeHTTP(ww, r)
 		slog.Info("request",
 			"method", r.Method, "path", r.URL.Path, "status", ww.Status(),
 			"bytes", ww.BytesWritten(), "dur", time.Since(start).String(), "ip", r.RemoteAddr,
-			"req_id", middleware.GetReqID(r.Context()))
+			"req_id", reqID)
 	})
 }
 

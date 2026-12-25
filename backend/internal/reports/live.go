@@ -12,6 +12,21 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+func liveCountColumnsSQL() string {
+	return `COALESCE(cnt.working, 0)::bigint AS working,
+  COALESCE(cnt.done, 0)::bigint AS done,
+  COALESCE(cnt.started_students, 0)::bigint AS started_students`
+}
+
+func liveAttemptCountsJoinSQL(examAlias string) string {
+	return `LEFT JOIN LATERAL (
+  SELECT COUNT(1) FILTER (WHERE a.status = 'in_progress') AS working,
+    COUNT(1) FILTER (WHERE a.status IN (` + doneStatuses + `)) AS done,
+    COUNT(DISTINCT a.student_id) AS started_students
+  FROM attempts a WHERE a.exam_id = ` + examAlias + `.id
+) cnt ON true`
+}
+
 // liveListSQL — GET /reports/live
 // Ujian published yang sedang berjalan (now antara open..close) + hitungan
 // status pengerjaan dari attempts (PRD FR-9.1, FR-9.2).
@@ -21,17 +36,10 @@ SELECT e.id::text, e.name, e.subject_name,
     JOIN classes c ON c.id = ea.class_id
     WHERE ea.exam_id = e.id AND ea.target_type='class'), '') AS classes,
   GREATEST(0, CEIL(EXTRACT(EPOCH FROM (e.close_at - now()))))::bigint AS close_in_seconds,
-  COALESCE(cnt.working, 0)::bigint,
-  COALESCE(cnt.done, 0)::bigint,
-  COALESCE(cnt.started_students, 0)::bigint,
+  ` + liveCountColumnsSQL() + `,
   ` + participantsExpr("e") + `::bigint AS participants
 FROM exams e
-LEFT JOIN LATERAL (
-  SELECT COUNT(1) FILTER (WHERE a.status = 'in_progress') AS working,
-    COUNT(1) FILTER (WHERE a.status IN (` + doneStatuses + `)) AS done,
-    COUNT(DISTINCT a.student_id) AS started_students
-  FROM attempts a WHERE a.exam_id = e.id
-) cnt ON true
+` + liveAttemptCountsJoinSQL("e") + `
 WHERE e.status='published' AND now() >= e.open_at AND now() <= e.close_at
 ORDER BY e.close_at, e.name`
 
@@ -52,7 +60,7 @@ func (m *Module) liveList(w http.ResponseWriter, r *http.Request) {
 
 // liveListData membangun daftar ujian berjalan + hitungan status (dipakai
 // REST /reports/live dan stream SSE).
-func (m *Module) liveListData(ctx context.Context, tenantID string) ([]map[string]any, error) {
+func (m *Module) loadLiveListData(ctx context.Context, tenantID string) ([]map[string]any, error) {
 	items := []map[string]any{}
 	err := m.a.DB.WithTenant(ctx, tenantID, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, liveListSQL)
@@ -91,17 +99,10 @@ func (m *Module) liveListData(ctx context.Context, tenantID string) ([]map[strin
 // liveSummarySQL — ringkasan satu ujian berjalan (dipakai di detail live).
 var liveSummarySQL = `
 SELECT
-  COALESCE(cnt.working, 0)::bigint AS working,
-  COALESCE(cnt.done, 0)::bigint AS done,
-  COALESCE(cnt.started_students, 0)::bigint AS started_students,
+  ` + liveCountColumnsSQL() + `,
   ` + participantsExpr("ex") + `::bigint AS participants
 FROM exams ex
-LEFT JOIN LATERAL (
-  SELECT COUNT(1) FILTER (WHERE a.status = 'in_progress') AS working,
-    COUNT(1) FILTER (WHERE a.status IN (` + doneStatuses + `)) AS done,
-    COUNT(DISTINCT a.student_id) AS started_students
-  FROM attempts a WHERE a.exam_id = ex.id
-) cnt ON true
+` + liveAttemptCountsJoinSQL("ex") + `
 WHERE ex.id = $1`
 
 // liveDetail — GET /reports/live/{examId}?class_id=&q=
@@ -134,7 +135,7 @@ func (m *Module) liveDetail(w http.ResponseWriter, r *http.Request) {
 
 // liveDetailData membangun detail live satu ujian: meta ujian + ringkasan +
 // daftar siswa per status (dipakai REST /reports/live/{id} dan stream SSE).
-func (m *Module) liveDetailData(ctx context.Context, tenantID, examID, classID, search string) (map[string]any, error) {
+func (m *Module) loadLiveDetailData(ctx context.Context, tenantID, examID, classID, search string) (map[string]any, error) {
 	var (
 		out      map[string]any
 		students = []map[string]any{}

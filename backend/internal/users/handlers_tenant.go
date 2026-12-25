@@ -57,7 +57,7 @@ func (m *Module) deleteTenant(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Password string `json:"password" validate:"required"`
 	}
-	if err := httpx.Decode(r, &req); err != nil {
+	if err := m.decodeValidated(r, &req); err != nil {
 		httpx.Error(w, err)
 		return
 	}

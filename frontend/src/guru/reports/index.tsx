@@ -4,6 +4,8 @@
 import { useQuery } from '@tanstack/react-query'
 import { useNavigate } from 'react-router-dom'
 import { api } from '@/lib/api'
+import { useLiveReportList } from '@/lib/useLiveReportList'
+import { LiveStatusBadge } from '@/components/LiveStatusBadge'
 import { EmptyState, ErrorBox, PageHeader, Panel, ProgressBar, SkeletonRows, StatCard } from '../ui'
 import { asDict, asList, fmtDateTime, unwrap } from '../types'
 import {
@@ -22,11 +24,7 @@ type LiveRow = Record<string, unknown>
 export default function ReportsHome() {
   const nav = useNavigate()
 
-  const live = useQuery({
-    queryKey: ['reports', 'live'],
-    queryFn: async () => unwrap(await api('/reports/live')),
-    refetchInterval: 30_000,
-  })
+  const { liveStatus, ...live } = useLiveReportList()
   const history = useQuery({
     queryKey: ['reports', 'history', '', '', '', '', ''],
     queryFn: async () => unwrap(await api('/reports/history')),
@@ -66,6 +64,7 @@ export default function ReportsHome() {
         title="Laporan"
         desc="Pantau ujian yang sedang berjalan dan telusuri arsip hasil ujian."
         icon={<IconChart2 size={18} />}
+        action={<LiveStatusBadge status={liveStatus} />}
       />
 
       <div className="grid grid-cols-2 gap-2.5 sm:gap-3 lg:grid-cols-4">

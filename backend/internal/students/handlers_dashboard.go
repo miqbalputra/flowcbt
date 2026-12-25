@@ -19,7 +19,9 @@ func (m *Module) dashboard(w http.ResponseWriter, r *http.Request) {
 
 	var (
 		examsRunning, examsScheduled, examsOpenNow int
-		classesCount                               int
+		examsTotal, examsDraftCount                int
+		examsPublishedCount                        int
+		classesCount, questionSetsCount            int
 		lastAvg                                    float64
 		lastExamName                               string
 	)
@@ -48,6 +50,19 @@ func (m *Module) dashboard(w http.ResponseWriter, r *http.Request) {
 		}
 		if err := tx.QueryRow(ctx, `
 			SELECT COUNT(1) FROM classes WHERE archived=false`).Scan(&classesCount); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(ctx, `SELECT COUNT(1) FROM question_sets`).Scan(&questionSetsCount); err != nil {
+			return err
+		}
+		// Ringkasan seluruh ujian dipakai panduan dashboard untuk menentukan
+		// langkah berikutnya tanpa menebak dari ujian yang sedang berjalan saja.
+		if err := tx.QueryRow(ctx, `
+			SELECT COUNT(1),
+			       COUNT(1) FILTER (WHERE status='draft'),
+			       COUNT(1) FILTER (WHERE status='published')
+			FROM exams`).
+			Scan(&examsTotal, &examsDraftCount, &examsPublishedCount); err != nil {
 			return err
 		}
 		// Rata-rata nilai ujian terakhir yang punya submit/graded.
@@ -80,13 +95,17 @@ func (m *Module) dashboard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.OK(w, map[string]any{"data": map[string]any{
-		"exams_running":   examsRunning,
-		"exams_scheduled": examsScheduled,
-		"exams_open_now":  examsOpenNow,
-		"students_count":  q.StudentsCount,
-		"classes_count":   classesCount,
-		"last_exam_avg":   lastAvg,
-		"last_exam_name":  lastExamName,
-		"quota":           q,
+		"exams_running":         examsRunning,
+		"exams_scheduled":       examsScheduled,
+		"exams_open_now":        examsOpenNow,
+		"students_count":        q.StudentsCount,
+		"classes_count":         classesCount,
+		"question_sets_count":   questionSetsCount,
+		"exams_total":           examsTotal,
+		"exams_draft_count":     examsDraftCount,
+		"exams_published_count": examsPublishedCount,
+		"last_exam_avg":         lastAvg,
+		"last_exam_name":        lastExamName,
+		"quota":                 q,
 	}})
 }

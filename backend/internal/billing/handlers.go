@@ -28,7 +28,9 @@ func (m *Module) Routes(r chi.Router) {
 		r.Post("/billing/checkout", m.checkout)
 		r.Get("/billing/invoices", m.invoices)
 		r.Get("/billing/export-all", m.exportAll)
-		r.Post("/billing/simulate-pay", m.simulatePay)
+		if m.a != nil && m.a.Cfg != nil && isExplicitDevelopmentEnv(m.a.Cfg.Env) {
+			r.Post("/billing/simulate-pay", m.simulatePay)
+		}
 	})
 
 	r.Post("/webhooks/payment/midtrans", m.webhookMidtrans)

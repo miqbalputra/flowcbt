@@ -32,6 +32,11 @@ type Module struct {
 	// tiket SSE sekali-pakai (lihat stream_ticket.go)
 	ticketMu sync.Mutex
 	tickets  map[string]streamTicket
+
+	// State cache/singleflight dan slot SSE diinisialisasi lazy agar Module
+	// literal pada test lama tetap kompatibel.
+	liveOnce  sync.Once
+	liveState *liveResource
 }
 
 func Init(a *app.App) *Module {

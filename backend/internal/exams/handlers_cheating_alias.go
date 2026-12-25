@@ -17,6 +17,9 @@ type cheatDecisionAttemptReq struct {
 }
 
 func (m *Module) attemptCheatingDecision(w http.ResponseWriter, r *http.Request) {
+	if !requireStaff(w, r) {
+		return
+	}
 	tenantID, okT := m.tenant(w, r)
 	if !okT {
 		return
@@ -52,6 +55,9 @@ func (m *Module) attemptCheatingDecision(w http.ResponseWriter, r *http.Request)
 
 func applyCheatingDecision(r *http.Request, tbody pgx.Tx, tenantID, attemptID, decision, reason string) error {
 	ctx2 := r.Context()
+	if !staffClaims(ctxinfo.Claims(ctx2)) {
+		return httpx.ErrForbidden
+	}
 	a, err := loadAttempt(ctx2, tbody, attemptID)
 	if err != nil {
 		return err

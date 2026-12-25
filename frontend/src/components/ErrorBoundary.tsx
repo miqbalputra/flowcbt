@@ -21,11 +21,12 @@ export class ErrorBoundary extends Component<Props, State> {
   render() {
     if (!this.state.error) return this.props.children
     return (
-      <div className="min-h-full flex items-center justify-center p-6">
+      <main id="main-content" tabIndex={-1} className="min-h-full flex items-center justify-center p-6">
+        <a href="#main-content" className="skip-link">Lewati ke konten utama</a>
         <div className="card max-w-sm w-full text-center space-y-3" role="alert">
           <div className="w-10 h-10 mx-auto mb-2 rounded-lg bg-danger-soft text-danger flex items-center justify-center" aria-hidden><IconWarn size={18} /></div>
           <div>
-            <div className="font-bold">Terjadi kesalahan tak terduga</div>
+            <h1 className="font-bold">Terjadi kesalahan tak terduga</h1>
             <div className="text-sm text-muted mt-1">
               Coba muat ulang halaman. Pengerjaan ujianmu yang sudah tersimpan tetap aman.
             </div>
@@ -40,7 +41,7 @@ export class ErrorBoundary extends Component<Props, State> {
             </button>
           </div>
         </div>
-      </div>
+      </main>
     )
   }
 }

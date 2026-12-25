@@ -44,6 +44,12 @@ func RequireAuth(secret string, roles ...string) func(http.Handler) http.Handler
 					return
 				}
 			}
+			// Role ditolak lebih dulu agar request yang jelas tidak berhak tidak
+			// memicu query. Root router memasang checker status CURRENT di context.
+			if apiErr := checkCurrentStatus(r.Context(), claims, r.Method); apiErr != nil {
+				httpx.Error(w, apiErr)
+				return
+			}
 			next.ServeHTTP(w, r.WithContext(ctxinfo.WithClaims(r.Context(), claims)))
 		})
 	}
@@ -55,6 +61,12 @@ func OptionalAuth(secret string) func(http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if header := r.Header.Get("Authorization"); strings.HasPrefix(header, "Bearer ") {
 				if claims, err := auth.VerifyAccessToken(secret, strings.TrimPrefix(header, "Bearer ")); err == nil && isFullSession(claims) {
+					// Token opcional yang valid tetap tidak boleh dipakai bila status
+					// current-nya ditolak atau checker tidak tersedia.
+					if apiErr := checkCurrentStatus(r.Context(), claims, r.Method); apiErr != nil {
+						httpx.Error(w, apiErr)
+						return
+					}
 					r = r.WithContext(ctxinfo.WithClaims(r.Context(), claims))
 				}
 			}
@@ -96,6 +108,12 @@ func RequireAuthQueryOrHeader(secret string, roles ...string) func(http.Handler)
 					httpx.Error(w, httpx.ErrForbidden)
 					return
 				}
+			}
+			// Role ditolak lebih dulu agar request yang jelas tidak berhak tidak
+			// memicu query. Root router memasang checker status CURRENT di context.
+			if apiErr := checkCurrentStatus(r.Context(), claims, r.Method); apiErr != nil {
+				httpx.Error(w, apiErr)
+				return
 			}
 			next.ServeHTTP(w, r.WithContext(ctxinfo.WithClaims(r.Context(), claims)))
 		})

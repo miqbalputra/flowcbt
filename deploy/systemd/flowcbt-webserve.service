@@ -1,15 +1,43 @@
 [Unit]
-Description=FlowCBT static server + reverse proxy (5173)
+Description=FlowCBT static server + reverse proxy (loopback:5173)
 After=network-online.target flowcbt-api.service
 Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/opt/flowcbt/bin/flowcbt-webserve -addr 0.0.0.0:5173 -dist /home/ubuntu/project/App_CBT/frontend/dist -api http://127.0.0.1:8080
-Restart=always
-RestartSec=3
-User=root
+User=flowcbt
+Group=flowcbt
+EnvironmentFile=-/opt/flowcbt/flowcbt.env
+WorkingDirectory=/opt/flowcbt
+ExecStart=/opt/flowcbt/bin/flowcbt-webserve -addr 127.0.0.1:5173 -dist /opt/flowcbt/frontend/dist -api http://127.0.0.1:8080
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=30
+# Runtime default: SHUTDOWN_TIMEOUT=45s adalah budget overall; drain upload
+# SHUTDOWN_UPLOAD_DRAIN_TIMEOUT=30s termasuk di dalam budget tersebut (bukan
+# tambahan). TimeoutStopSec=60s menyisakan margin 15s untuk penutupan pool/proses.
+TimeoutStopSec=60s
+UMask=0077
+LimitNOFILE=4096
+MemoryMax=256M
+CPUQuota=50%
+TasksMax=64
 NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+AmbientCapabilities=
+LockPersonality=true
+ReadWritePaths=/opt/flowcbt/data
 
 [Install]
 WantedBy=multi-user.target

@@ -3,7 +3,10 @@ package students
 import (
 	"bytes"
 	"encoding/csv"
+	"io"
 	"net/http"
+	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,10 +26,19 @@ func (m *Module) exportStudents(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	tenantID := ctxinfo.TenantID(ctx)
 	q := r.URL.Query()
+	access, err := m.classAccess(ctx, tenantID)
+	if err != nil {
+		httpx.Error(w, err)
+		return
+	}
 
 	classID := strings.TrimSpace(q.Get("class_id"))
 	if classID != "" && !isUUID(classID) {
 		httpx.Error(w, httpx.NewErr(400, "VALIDATION", "class_id tidak valid"))
+		return
+	}
+	if classID != "" && !access.allows(classID) {
+		httpx.Error(w, httpx.NewErr(403, "CLASS_RESTRICTED", "Kelas di luar batasan akun guru"))
 		return
 	}
 	format := strings.ToLower(strings.TrimSpace(q.Get("format")))
@@ -60,9 +72,63 @@ func (m *Module) exportStudents(w http.ResponseWriter, r *http.Request) {
 		where += " AND (s.name ILIKE $" + itoa(n) + " OR s.nis ILIKE $" + itoa(n) +
 			" OR s.student_code ILIKE $" + itoa(n) + " OR s.username ILIKE $" + itoa(n) + ")"
 	}
+	if access.restricted {
+		args = append(args, access.idList())
+		where += " AND s.class_id::text = ANY($" + itoa(len(args)) + "::text[])"
+	}
 
-	data := [][]string{}
-	err := m.a.DB.WithTenant(ctx, tenantID, func(tx pgx.Tx) error {
+	// Spool hasil ke disk agar query/error selesai sebelum header HTTP dikirim,
+	// tanpa menahan seluruh baris atau workbook di memori selama network write.
+	tmp, err := os.CreateTemp("", "flowcbt-students-export-*")
+	if err != nil {
+		httpx.Error(w, err)
+		return
+	}
+	defer httpx.CleanupTempFile(tmp)
+	stamp := time.Now().Format("20060102")
+	filename := "siswa_" + stamp + "." + format
+
+	var csvWriter *csv.Writer
+	var workbook *excelize.File
+	var stream *excelize.StreamWriter
+	workbookClosed := false
+	if format == "csv" {
+		if _, err := tmp.Write([]byte("\xEF\xBB\xBF")); err != nil {
+			httpx.Error(w, err)
+			return
+		}
+		csvWriter = csv.NewWriter(tmp)
+		csvWriter.Comma = ';'
+		if err := writeStudentCSVRecord(csvWriter, exportHeaders); err != nil {
+			httpx.Error(w, err)
+			return
+		}
+	} else {
+		workbook = excelize.NewFile()
+		defer func() {
+			if !workbookClosed {
+				_ = workbook.Close()
+			}
+		}()
+		const sheet = "Siswa"
+		if err := workbook.SetSheetName("Sheet1", sheet); err != nil {
+			httpx.Error(w, err)
+			return
+		}
+		stream, err = workbook.NewStreamWriter(sheet)
+		if err != nil {
+			httpx.Error(w, err)
+			return
+		}
+		_ = stream.SetColWidth(1, len(exportHeaders), 22)
+		if err := stream.SetRow("A1", studentStreamRow(exportHeaders)); err != nil {
+			httpx.Error(w, err)
+			return
+		}
+	}
+
+	rowNumber := 1
+	err = m.a.DB.WithTenant(ctx, tenantID, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
 			SELECT s.name, s.gender, COALESCE(c.name,''), COALESCE(s.nis,''), COALESCE(s.username,''),
 			  COALESCE(s.email,''), COALESCE(s.parent_phone,''), s.status
@@ -77,7 +143,21 @@ func (m *Module) exportStudents(w http.ResponseWriter, r *http.Request) {
 			if err := rows.Scan(&name, &gender, &className, &nis, &username, &email, &phone, &status); err != nil {
 				return err
 			}
-			data = append(data, []string{name, gender, className, nis, username, email, phone, status})
+			rowNumber++
+			values := []string{name, gender, className, nis, username, email, phone, status}
+			if format == "csv" {
+				if err := writeStudentCSVRecord(csvWriter, values); err != nil {
+					return err
+				}
+				continue
+			}
+			cell, err := excelize.CoordinatesToCellName(1, rowNumber)
+			if err != nil {
+				return err
+			}
+			if err := stream.SetRow(cell, studentStreamRow(values)); err != nil {
+				return err
+			}
 		}
 		return rows.Err()
 	})
@@ -86,63 +166,80 @@ func (m *Module) exportStudents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	stamp := time.Now().Format("20060102")
-	filename := "siswa_" + stamp + "." + format
 	if format == "csv" {
-		body, err := csvBytes(exportHeaders, data)
-		if err != nil {
+		csvWriter.Flush()
+		if err := csvWriter.Error(); err != nil {
 			httpx.Error(w, err)
 			return
 		}
 		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
-		w.Header().Set("Content-Disposition", "attachment; filename=\""+filename+"\"")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(body)
-		return
-	}
-
-	f := excelize.NewFile()
-	defer f.Close()
-	const sheet = "Siswa"
-	_ = f.SetSheetName("Sheet1", sheet)
-	for i, h := range exportHeaders {
-		cell, _ := excelize.CoordinatesToCellName(i+1, 1)
-		_ = f.SetCellValue(sheet, cell, h)
-	}
-	for rIdx, row := range data {
-		for cIdx, v := range row {
-			cell, _ := excelize.CoordinatesToCellName(cIdx+1, rIdx+2)
-			_ = f.SetCellValue(sheet, cell, v)
+	} else {
+		if err := stream.Flush(); err != nil {
+			httpx.Error(w, err)
+			return
 		}
+		if err := workbook.Write(tmp); err != nil {
+			httpx.Error(w, err)
+			return
+		}
+		if err := workbook.Close(); err != nil {
+			httpx.Error(w, err)
+			return
+		}
+		workbookClosed = true
+		w.Header().Set("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 	}
-	_ = f.SetColWidth(sheet, "A", "H", 22)
-	buf, err := f.WriteToBuffer()
-	if err != nil {
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
 		httpx.Error(w, err)
 		return
 	}
-	w.Header().Set("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+	if stat, err := tmp.Stat(); err == nil {
+		w.Header().Set("Content-Length", strconv.FormatInt(stat.Size(), 10))
+	}
 	w.Header().Set("Content-Disposition", "attachment; filename=\""+filename+"\"")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(buf.Bytes())
+	_, _ = io.Copy(w, tmp)
 }
 
-// csvBytes: CSV + BOM, delimiter titik-koma agar langsung rapi di Excel locale ID.
+func safeStudentExportRow(row []string) []string {
+	out := make([]string, len(row))
+	for i, value := range row {
+		out[i] = httpx.SpreadsheetSafe(value)
+	}
+	return out
+}
+
+func studentStreamRow(row []string) []interface{} {
+	safe := safeStudentExportRow(row)
+	out := make([]interface{}, len(safe))
+	for i, value := range safe {
+		out[i] = value
+	}
+	return out
+}
+
+func writeStudentCSVRecord(writer *csv.Writer, row []string) error {
+	return writer.Write(safeStudentExportRow(row))
+}
+
+// csvBytes dipertahankan untuk pemanggil/test lama. Handler produksi tidak
+// memakainya karena melakukan streaming ke temporary file.
 func csvBytes(header []string, rows [][]string) ([]byte, error) {
 	var buf bytes.Buffer
 	buf.WriteString("\xEF\xBB\xBF")
-	w := csv.NewWriter(&buf)
-	w.Comma = ';'
-	if err := w.Write(header); err != nil {
+	writer := csv.NewWriter(&buf)
+	writer.Comma = ';'
+	if err := writeStudentCSVRecord(writer, header); err != nil {
 		return nil, err
 	}
 	for _, row := range rows {
-		if err := w.Write(row); err != nil {
+		if err := writeStudentCSVRecord(writer, row); err != nil {
 			return nil, err
 		}
 	}
-	w.Flush()
-	if err := w.Error(); err != nil {
+	writer.Flush()
+	if err := writer.Error(); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil

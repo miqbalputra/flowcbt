@@ -12,7 +12,9 @@ import { downloadFile } from '../files'
 import { toast } from '@/components/toast'
 import { Modal } from '@/components/modal'
 import { Callout, EmptyState, ErrorBox, PageHeader, Panel, SkeletonRows, StatCard } from '../ui'
-import { asDict, asList, errMessage, fmtDateTime, unwrap } from '../types'
+import {
+  asDict, asList, errMessage, fmtDateLong, fmtDateTime, fmtDayMonth, fmtTime, fmtYear, unwrap,
+} from '../types'
 import {
   IconDownload,
   IconEdit,
@@ -48,9 +50,8 @@ function waNumber(raw: string): string {
 
 const tglID = (iso: string) => {
   if (!iso) return ''
-  const d = new Date(iso + 'T00:00:00')
-  if (Number.isNaN(d.getTime())) return iso
-  return d.toLocaleDateString('id-ID', { day: '2-digit', month: 'long', year: 'numeric' })
+  const formatted = fmtDateLong(iso)
+  return formatted === '—' ? iso : formatted
 }
 
 export default function ExamCards() {
@@ -179,8 +180,8 @@ export default function ExamCards() {
           value={
             exam.open_at ? (
               <>
-                {new Date(String(exam.open_at)).toLocaleDateString('id-ID', { day: '2-digit', month: 'short' })}
-                <span className="hidden sm:inline">{` ${new Date(String(exam.open_at)).getFullYear()}`}</span>
+                {fmtDayMonth(exam.open_at)}
+                <span className="hidden sm:inline">{` ${fmtYear(exam.open_at)}`}</span>
               </>
             ) : (
               '—'
@@ -189,8 +190,8 @@ export default function ExamCards() {
           hint={
             exam.open_at ? (
               <>
-                <span className="sm:hidden">{new Date(String(exam.open_at)).getFullYear()} · </span>
-                {new Date(String(exam.open_at)).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })} WIB
+                <span className="sm:hidden">{fmtYear(exam.open_at)} · </span>
+                {fmtTime(exam.open_at)} WIB
               </>
             ) : undefined
           }

@@ -1,18 +1,23 @@
 // Kerangka aplikasi guru/admin — "Ruang Kerja" gaya portal institusi.
 // Desktop: sidebar 240px (brand ink + grup navigasi + kartu pengguna),
 // topbar tipis berisi jejak halaman. Mobile: bottom nav 5 slot + sheet.
-import { useEffect, useState, type ComponentType } from 'react'
+import { useEffect, useRef, useState, type ComponentType } from 'react'
 import { NavLink, Navigate, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
-import { api, clearTokens, getAccessToken, getRefreshToken } from '@/lib/api'
-import { send } from './rpc'
+import {
+  api, clearStaffSession, getStaffTabBinding, isStaffTabBindingCurrent,
+  logoutStaffSession, staffLogoutRequest,
+} from '@/lib/api'
 import { useAuth } from '@/stores/auth'
+import { logoutErrorDetail, logoutErrorMessage, type LogoutResult } from '@/lib/logout'
+import { COPY } from '@/lib/messageCatalog'
+import { toast } from '@/components/toast'
 import { ThemeToggle } from '@/components/ThemeToggle'
 import { Modal } from '@/components/modal'
 import { CommandPalette, useCommandPalette } from '@/components/CommandPalette'
 import {
   LogoMark, IconBank, IconChart2, IconClass, IconCredit, IconDashboard,
-  IconDots, IconExam, IconHistory, IconLogout, IconSearch, IconSettings, IconShield, IconStudents,
+  IconDots, IconExam, IconLogout, IconSearch, IconSettings, IconShield, IconStudents,
   IconChevronDown,
 } from '@/components/icons'
 import { asDict, unwrap } from './types'
@@ -40,7 +45,6 @@ const NAV_GROUPS: { label: string; items: NavItem[] }[] = [
     items: [
       { to: '/reports', label: 'Laporan', Ico: IconChart2 },
       { to: '/cheating', label: 'Anti-Curang', Ico: IconShield },
-      { to: '/audit', label: 'Audit Log', Ico: IconHistory },
     ],
   },
   {
@@ -61,12 +65,11 @@ const MOBILE_NAV = [
   { to: '/exams', label: 'Ujian', Ico: IconExam },
   { to: '/reports', label: 'Laporan', Ico: IconChart2 },
 ]
-const MORE_KEYS = ['/classes', '/question-sets', '/cheating', '/audit', '/billing', '/settings']
+const MORE_KEYS = ['/classes', '/question-sets', '/cheating', '/billing', '/settings']
 
 function titleFor(pathname: string): string {
   const rules: [RegExp, string][] = [
     [/^\/cheating/, 'Anti-Curang'],
-    [/^\/audit/, 'Audit Log'],
     [/^\/dashboard/, 'Dashboard'],
     [/^\/classes/, 'Kelas'],
     [/^\/students\/[^/]+/, 'Profil Siswa'],
@@ -97,7 +100,7 @@ function SessionBoot() {
       <div className="w-full max-w-sm space-y-3 rounded-lg border border-border bg-surface p-6 text-center shadow-xs">
         <div className="flex items-center justify-center gap-2">
           <LogoMark size={26} />
-          <span className="text-lg font-bold tracking-tight">FlowCBT</span>
+          <h1 className="text-lg font-bold tracking-tight">FlowCBT</h1>
         </div>
         <div className="skeleton mx-auto h-3 w-2/3" />
         <div className="skeleton h-9 w-full" />
@@ -107,47 +110,178 @@ function SessionBoot() {
   )
 }
 
-function doLogout() {
-  const rt = getRefreshToken()
-  // refresh hidup di cookie httpOnly — logout cukup POST /auth/logout
-  // (server mencabut & membersihkan cookie). Body opsional untuk mode lama.
-  send('/auth/logout', rt ? { refresh_token: rt } : {}, 'POST').catch(() => {})
-  clearTokens()
-}
-
 export default function ProtectedLayout() {
   const loc = useLocation()
   const navigate = useNavigate()
+  const logoutLock = useRef(false)
+  const [logoutRecovery, setLogoutRecovery] = useState<LogoutResult | null>(null)
+  const [logoutBusy, setLogoutBusy] = useState(false)
   const { session, setSession, logout } = useAuth()
+  const tabBinding = getStaffTabBinding()
+  const accessToken = tabBinding.accessToken
+  const bindingStale = !isStaffTabBindingCurrent(tabBinding)
+  // Selama strict cleanup/retry, tombstone atau penghapusan parsial milik tab
+  // ini tidak boleh langsung me-redirect sebelum error dan readback ditampilkan.
+  const cleanupRetryPending = logoutBusy || Boolean(logoutRecovery?.dataMayRemain)
+  const stale = bindingStale && !cleanupRetryPending
+  const [, setStorageVersion] = useState(0)
+  useEffect(() => {
+    const onStorage = () => setStorageVersion(version => version + 1)
+    window.addEventListener('storage', onStorage)
+    return () => window.removeEventListener('storage', onStorage)
+  }, [])
 
   const me = useQuery({
-    queryKey: ['auth', 'me'],
-    queryFn: async () => unwrap(await api('/auth/me')),
-    enabled: session?.kind !== 'staff' && !!getAccessToken(),
+    queryKey: ['auth', 'me', tabBinding.accountId, tabBinding.generation],
+    queryFn: async () => unwrap(await api('/auth/me', {
+      scope: 'staff',
+      refresh: false,
+      redirectOnUnauthorized: false,
+      sessionBinding: tabBinding,
+    })),
+    enabled: Boolean(accessToken) && !bindingStale && !cleanupRetryPending,
     retry: false,
     staleTime: 60_000,
   })
+  const meUser = me.data ? asDict(me.data.user ?? me.data) : null
+  const meUserId = String(meUser?.id ?? meUser?.user_id ?? '')
+  const sessionUserId = session?.kind === 'staff' ? session.userId : ''
+
+  function invalidateStaffSession() {
+    void clearStaffSession(tabBinding).then(cleared => {
+      if (cleared) logout()
+    }).catch(() => { /* lock error tidak boleh menjadi unhandled rejection */ })
+  }
 
   useEffect(() => {
-    if (!me.data) return
-    const u = asDict(me.data.user ?? me.data)
-    const role = String(u.role ?? '')
+    // Respons lama hanya boleh mengubah UI lokal tab ini. Jangan cleanup current
+    // credential bila binding tab sudah kalah oleh commit tab lain.
+    if (cleanupRetryPending) return
+    if (bindingStale || !isStaffTabBindingCurrent(tabBinding)) {
+      logout()
+      return
+    }
+    if (!accessToken) return
+    if (me.isError) {
+      invalidateStaffSession()
+      return
+    }
+    if (!meUser) return
+    const role = String(meUser.role ?? '')
+    if (!meUserId || !['owner', 'teacher', 'superadmin'].includes(role) ||
+        (session?.kind === 'staff' && sessionUserId !== meUserId)) {
+      // ID/role yang berubah tidak boleh mengisi Shell akun sebelumnya.
+      invalidateStaffSession()
+      return
+    }
+    if (session?.kind === 'staff') return
+    if (!isStaffTabBindingCurrent(tabBinding)) {
+      logout()
+      return
+    }
     setSession({
       kind: 'staff',
-      userId: String(u.id ?? u.user_id ?? ''),
-      role: (['owner', 'teacher', 'superadmin'].includes(role) ? role : 'owner') as 'owner' | 'teacher' | 'superadmin',
-      tenantId: String(u.tenant_id ?? ''),
-      name: String(u.full_name || u.name || 'Guru'),
+      userId: meUserId,
+      role: role as 'owner' | 'teacher' | 'superadmin',
+      tenantId: String(meUser.tenant_id ?? ''),
+      name: String(meUser.full_name || meUser.name || 'Guru'),
     })
-  }, [me.data, setSession])
+  }, [
+    accessToken, stale, bindingStale, cleanupRetryPending, tabBinding.accountId, tabBinding.generation,
+    me.isError, meUser, meUserId, session?.kind, sessionUserId, setSession, logout,
+  ])
 
-  const staff = session?.kind === 'staff' ? session : null
-  if (staff) return <Shell name={staff.name} role={staff.role} onLogout={() => { doLogout(); logout(); navigate('/login') }} />
-  if (!getAccessToken()) return <Navigate to="/login" replace state={{ from: loc.pathname }} />
-  // Sesi valid tapi state belum terisi (efek belum jalan) — tetap tampilkan boot,
-  // jangan lempar ke /login (menyebabkan deep-link selalu balik ke /dashboard).
-  if (me.data || me.fetchStatus === 'fetching') return <SessionBoot />
-  return <Navigate to="/login" replace state={{ from: loc.pathname }} />
+  async function handleLogout(forceLocal = false) {
+    if (logoutLock.current) return
+    logoutLock.current = true
+    setLogoutBusy(true)
+    setLogoutRecovery(null)
+    // Snapshot lokal tab; bukan generation/current account yang dibaca saat klik.
+    const expected = getStaffTabBinding()
+    try {
+      const result = await logoutStaffSession(expected, staffLogoutRequest, cleanupResult => {
+        if (!cleanupResult.confirmed) toast('Data di perangkat ini sudah dibersihkan, tetapi kami belum bisa memastikan akun sudah keluar dari server.', 'warn', { duration: 0 })
+        setLogoutRecovery(null)
+        logout()
+        navigate('/login', { replace: true })
+      }, { forceLocal })
+      if ((result.status === 'unconfirmed' && !result.applied) || result.dataMayRemain || result.cleanupError) {
+        setLogoutRecovery(result)
+        const error = result.cleanupError ?? result.error
+        if (error) toast(logoutErrorMessage(error), 'error')
+      } else if (result.status === 'stale') {
+        toast(COPY.logout.newTabSession, 'info')
+      }
+    } finally {
+      setLogoutBusy(false)
+      logoutLock.current = false
+    }
+  }
+
+  const staffSession = session?.kind === 'staff' ? session : null
+  const staff = !stale && staffSession && me.data && meUserId === staffSession.userId ? staffSession : null
+  const cleanupFailed = Boolean(logoutRecovery?.dataMayRemain || logoutRecovery?.cleanupError)
+  const logoutDetail = logoutErrorDetail(logoutRecovery?.cleanupError ?? logoutRecovery?.error)
+  const logoutRecoveryOverlay = logoutRecovery && !logoutRecovery.applied ? (
+    <section
+      className="fixed inset-x-4 bottom-20 z-[60] mx-auto max-w-md rounded-lg border border-warn-line bg-surface p-4 shadow-lg"
+      role="alert"
+      aria-label={cleanupFailed ? 'Pembersihan data di perangkat belum selesai' : 'Keluar dari akun belum selesai'}
+    >
+      <p className="text-sm text-text">
+        {logoutRecovery.cleanupError
+          ? logoutErrorMessage(logoutRecovery.cleanupError)
+          : logoutRecovery.error ? logoutErrorMessage(logoutRecovery.error) : COPY.logout.localNotConfirmed}
+      </p>
+      {!cleanupFailed && <p className="mt-1 text-xs text-muted">{COPY.logout.localRetained}</p>}
+      <div className="mt-3 flex flex-wrap justify-end gap-2">
+        {cleanupFailed ? (
+          logoutRecovery.retryRequired ? (
+            <button
+              type="button"
+              className="btn-danger min-h-11"
+              disabled={logoutBusy}
+              onClick={() => void handleLogout(true)}
+            >
+              {COPY.logout.retryCleanup}
+            </button>
+          ) : (
+            <button type="button" className="btn-quiet min-h-11" onClick={() => window.location.reload()}>
+              {COPY.logout.reload}
+            </button>
+          )
+        ) : (
+          <>
+            <button type="button" className="btn-quiet min-h-11" disabled={logoutBusy} onClick={() => setLogoutRecovery(null)}>{COPY.logout.cancel}</button>
+            {logoutRecovery.retryRequired && (
+              <button type="button" className="btn-primary min-h-11" disabled={logoutBusy} onClick={() => void handleLogout(false)}>
+                {COPY.logout.retryLogout}
+              </button>
+            )}
+            <button type="button" className="btn-danger min-h-11" disabled={logoutBusy} onClick={() => void handleLogout(true)}>
+              {COPY.logout.logoutLocal}
+            </button>
+          </>
+        )}
+      </div>
+      {logoutDetail && (
+        <details className="mt-2 text-xs text-muted">
+          <summary className="cursor-pointer select-none">{COPY.common.technicalSummary}</summary>
+          <p className="mono mt-1 break-words">{logoutDetail}</p>
+        </details>
+      )}
+    </section>
+  ) : null
+  if (stale) return <Navigate to="/login" replace state={{ from: loc.pathname, stale: true }} />
+  if (staff) return (
+    <>
+      <Shell name={staff.name} role={staff.role} onLogout={() => { void handleLogout(false) }} />
+      {logoutRecoveryOverlay}
+    </>
+  )
+  if (!accessToken) return <Navigate to="/login" replace state={{ from: loc.pathname }} />
+  // Shell hanya dirender setelah /auth/me mengonfirmasi ID akun yang sama.
+  return <><SessionBoot />{logoutRecoveryOverlay}</>
 }
 
 function Shell({ name, role, onLogout }: { name: string; role?: string; onLogout: () => void }) {
@@ -175,7 +309,7 @@ function Shell({ name, role, onLogout }: { name: string; role?: string; onLogout
         <nav className="flex-1 space-y-4 overflow-y-auto px-2.5 py-3.5" aria-label="Navigasi utama">
           {NAV_GROUPS.map(group => (
             <div key={group.label}>
-              <div className="px-2 pb-1.5 text-[10px] font-bold uppercase tracking-[0.09em] text-muted/80">{group.label}</div>
+              <div className="px-2 pb-1.5 text-[10px] font-bold uppercase tracking-[0.09em] text-muted">{group.label}</div>
               <div className="space-y-0.5">
                 {group.items.map(item => (
                   <NavLink
@@ -183,7 +317,7 @@ function Shell({ name, role, onLogout }: { name: string; role?: string; onLogout
                     to={item.to}
                     end={item.to === '/reports'}
                     className={({ isActive }) =>
-                      `flex min-h-10 items-center gap-2.5 rounded-md border px-2.5 text-sm transition-colors ${
+                      `flex min-h-11 items-center gap-2.5 rounded-md border px-2.5 text-sm transition-colors ${
                         isActive
                           ? 'border-primary-line bg-primary-soft font-semibold text-primary'
                           : 'border-transparent text-muted hover:bg-canvas hover:text-text'
@@ -208,7 +342,7 @@ function Shell({ name, role, onLogout }: { name: string; role?: string; onLogout
               <div className="truncate text-[13px] font-semibold leading-tight">{name}</div>
               <div className="truncate text-[11px] text-muted">{roleLabel}</div>
             </div>
-            <button type="button" onClick={onLogout} title="Keluar" aria-label="Keluar" className="btn-quiet h-9 w-9 !p-0">
+            <button type="button" onClick={onLogout} title="Keluar" aria-label="Keluar" className="btn-quiet h-11 w-11 !p-0">
               <IconLogout size={16} />
             </button>
           </div>
@@ -222,15 +356,15 @@ function Shell({ name, role, onLogout }: { name: string; role?: string; onLogout
             <div className="flex min-w-0 flex-1 items-center gap-2">
               <span className="hidden text-xs text-muted sm:inline">FlowCBT</span>
               <span aria-hidden className="hidden text-muted sm:inline">/</span>
-              <h1 className="truncate text-sm font-semibold sm:text-[15px]">{title}</h1>
+              <div className="truncate text-sm font-semibold sm:text-[15px]">{title}</div>
             </div>
             <span className="hidden max-w-40 truncate text-xs text-muted md:inline">{name}</span>
             <button
               type="button"
               onClick={() => palette.setOpen(true)}
-              className="btn-quiet flex h-10 min-w-10 items-center gap-2 !px-2.5 text-xs text-muted"
-              title="Cari cepat (Ctrl+K)"
-              aria-label="Buka pencarian global (Ctrl+K)"
+              className="btn-quiet flex h-11 min-w-11 items-center gap-2 !px-2.5 text-xs text-muted"
+              title="Navigasi cepat (Ctrl+K)"
+              aria-label="Buka navigasi cepat halaman dan fitur (Ctrl+K)"
             >
               <IconSearch size={15} />
               <span className="hidden lg:inline">Cari…</span>
@@ -248,7 +382,7 @@ function Shell({ name, role, onLogout }: { name: string; role?: string; onLogout
             </button>
           </div>
         </header>
-        <main className="mx-auto w-full max-w-[1240px] px-3 py-4 sm:px-5 sm:py-5 lg:px-7 lg:py-6">
+        <main id="main-content" tabIndex={-1} className="mx-auto w-full max-w-[1240px] px-3 py-4 outline-none sm:px-5 sm:py-5 lg:px-7 lg:py-6">
           <Outlet />
         </main>
       </div>

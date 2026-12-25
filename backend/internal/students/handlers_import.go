@@ -1,12 +1,18 @@
 package students
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/csv"
+	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"flowcbt/backend/internal/auth"
 	"flowcbt/backend/internal/ctxinfo"
@@ -18,7 +24,11 @@ import (
 
 // ---------- Import siswa (FR-3.3, FR-3.3b) ----------
 
-const importMaxRows = 1000
+const (
+	importMaxRows                   = 1000
+	maxStudentImportBytes           = 10 << 20
+	studentImportCommitBodyMaxBytes = 5 << 20
+)
 
 var importHeaders = []string{"Nama", "Jenis Kelamin", "Kelas", "NIS"}
 
@@ -67,7 +77,19 @@ type importRowOut struct {
 
 // POST /students/import/preview (multipart "file") — parse xlsx/csv & validasi baris.
 func (m *Module) importPreview(w http.ResponseWriter, r *http.Request) {
-	rows, err := readImportFile(r)
+	maxBytes := int64(maxStudentImportBytes)
+	if configured := m.a.Cfg.UploadMaxBytes; configured > 0 && configured < maxBytes {
+		maxBytes = configured
+	}
+	maxMemory := m.a.Cfg.UploadMultipartMemoryBytes
+	if maxMemory <= 0 {
+		maxMemory = 1 << 20
+	}
+	maxRows := m.a.Cfg.ImportMaxRows
+	if maxRows <= 0 || maxRows > importMaxRows {
+		maxRows = importMaxRows
+	}
+	rows, err := readImportFileWithLimits(w, r, maxBytes, maxMemory, maxRows)
 	if err != nil {
 		httpx.Error(w, err)
 		return
@@ -104,148 +126,421 @@ type loginCard struct {
 	TempPassword string `json:"temp_password"`
 }
 
-// POST /students/import/commit — baris valid saja: auto-buat kelas, cek kuota total,
-// buat siswa + kartu login (username & password awal plaintext, sekali).
+// POST /students/import/commit — claim idempotensi sebelum Argon2; efek import
+// dan response terenkripsi commit/rollback dalam transaksi final yang sama.
 func (m *Module) importCommit(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	tenantID := ctxinfo.TenantID(ctx)
 	actorID := ctxinfo.UserID(ctx)
+	if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(actorID) == "" {
+		httpx.Error(w, httpx.NewErr(http.StatusForbidden, "IDEMPOTENCY_USER_REQUIRED", "Tenant/user tidak teridentifikasi untuk Idempotency-Key"))
+		return
+	}
+	key, err := studentImportKey(r)
+	if err != nil {
+		httpx.Error(w, err)
+		return
+	}
+	body, err := readStudentImportCommitBody(w, r)
+	if err != nil {
+		httpx.Error(w, err)
+		return
+	}
+	requestHash := sha256.Sum256(body)
 	var req importCommitReq
 	if err := m.validateReq(r, &req); err != nil {
 		httpx.Error(w, err)
 		return
 	}
-	if len(req.Rows) > importMaxRows {
-		httpx.Error(w, httpx.NewErr(400, "VALIDATION", "Maksimal "+itoa(importMaxRows)+" baris per import"))
+	maxRows := m.a.Cfg.ImportMaxRows
+	if maxRows <= 0 || maxRows > importMaxRows {
+		maxRows = importMaxRows
+	}
+	if len(req.Rows) > maxRows {
+		httpx.Error(w, httpx.NewErr(400, "VALIDATION", "Maksimal "+itoa(maxRows)+" baris per import"))
 		return
 	}
-
-	// Kuota & status sewa (pool admin via billing).
-	q, err := m.billing.Quota(ctx, tenantID)
+	crypto, err := newStudentImportResponseCrypto(m.a.Cfg.SnapshotEncryptionKey, m.a.Cfg.JWTSecret)
 	if err != nil {
-		httpx.Error(w, err)
+		httpx.Error(w, httpx.NewErr(http.StatusInternalServerError, "IDEMPOTENCY_ENCRYPTION_KEY_INVALID", "Kunci enkripsi import tidak valid; periksa SNAPSHOT_ENCRYPTION_KEY atau JWT_SECRET"))
 		return
 	}
-	if q.ReadOnly {
-		httpx.Error(w, httpx.NewErr(403, "READ_ONLY", "Sekolah sedang dalam mode baca-saja"))
-		return
+	scope := studentImportIdempotencyScope{TenantID: tenantID, UserID: actorID, Key: key, RequestHash: requestHash}
+	var runTx studentImportTxRunner = func(ctx context.Context, fn func(studentImportIdempotencyTx) error) error {
+		return m.a.DB.WithTenant(ctx, tenantID, func(tx pgx.Tx) error {
+			if err := scopeStudentImportIdempotencyUser(ctx, tx, actorID); err != nil {
+				return err
+			}
+			return fn(&studentImportPostgresTx{Tx: tx})
+		})
 	}
 
-	var (
-		created    int
-		skipped    int
-		loginCards []loginCard
-	)
-	err = m.a.DB.WithTenant(ctx, tenantID, func(tx pgx.Tx) error {
-		// Hitung ulang di dalam transaksi (konsisten dengan RLS tenant).
-		var current int
-		if err := tx.QueryRow(ctx, `
-			SELECT COUNT(1) FROM students
-			WHERE status='active' AND is_guest=false AND merged_into_id IS NULL`).Scan(&current); err != nil {
+	// Hasil prepare hanya dipakai finalizer yang benar-benar melihat processing.
+	var maxStudents int
+	var access classAccess
+	var valid []importCommitRow
+	var skipped int
+	var credentials []preparedImportCredential
+	prepare := func(ctx context.Context) error {
+		// Kuota & status sewa tetap melalui billing/Admin seperti jalur lama.
+		q, err := m.billing.Quota(ctx, tenantID)
+		if err != nil {
 			return err
 		}
-		remaining := q.MaxStudents - current
-
-		// Validasi ulang di server; baris tidak valid dihitung "skipped".
-		valid := make([]importCommitRow, 0, len(req.Rows))
-		dc := newDupChecker()
-		for _, row := range req.Rows {
-			name := strings.TrimSpace(row.Name)
-			gender, okGender := normalizeGender(row.Gender)
-			className := strings.TrimSpace(row.ClassName)
-			nis := strings.TrimSpace(row.NIS)
-			if len([]rune(name)) < 3 || !okGender || className == "" {
-				skipped++
-				continue
-			}
-			if _, dup := dc.check(name, className, nis); dup {
-				skipped++
-				continue
-			}
-			valid = append(valid, importCommitRow{Name: name, Gender: gender, ClassName: className, NIS: nis})
+		if q == nil {
+			return errors.New("kuota import tidak tersedia")
 		}
-		if len(valid) > remaining {
+		if q.ReadOnly {
+			return httpx.NewErr(http.StatusForbidden, "READ_ONLY", "Sekolah sedang dalam mode baca-saja")
+		}
+		access, err = m.classAccess(ctx, tenantID)
+		if err != nil {
+			return err
+		}
+		valid, skipped = validateImportCommitRows(req.Rows)
+		if remaining := q.MaxStudents - q.StudentsCount; len(valid) > remaining {
 			return quotaExceededErr(remaining, len(valid))
 		}
-
-		// Pastikan kelas tersedia (buat otomatis bila belum ada).
-		classIDs := map[string]string{} // lower(name) -> id
-		for _, row := range valid {
-			key := lowerKey(row.ClassName)
-			if _, ok := classIDs[key]; ok {
-				continue
-			}
-			id, err := ensureClassTx(ctx, tx, tenantID, row.ClassName)
-			if err != nil {
-				return err
-			}
-			classIDs[key] = id
+		maxStudents = q.MaxStudents
+		// Argon2 berjalan di luar transaksi dan tetap dibatasi worker pool/global limiter.
+		credentials, err = prepareImportHashes(ctx, valid, m.a.Cfg.Argon2Concurrency)
+		return err
+	}
+	finalize := func(ctx context.Context, tx pgx.Tx) ([]byte, error) {
+		result, err := executeStudentImportTx(ctx, tx, tenantID, actorID, maxStudents, access, valid, skipped, credentials)
+		if err != nil {
+			return nil, err
 		}
-
-		// Duplikat yang sudah ada di database -> dilewati (skipped).
-		type target struct {
-			row   importCommitRow
-			class string
-		}
-		targets := make([]target, 0, len(valid))
-		for _, row := range valid {
-			classID := classIDs[lowerKey(row.ClassName)]
-			var dup bool
-			var err error
-			if row.NIS != "" {
-				err = tx.QueryRow(ctx, `
-					SELECT EXISTS(SELECT 1 FROM students
-						WHERE nis=$1 AND status='active' AND is_guest=false AND merged_into_id IS NULL)`,
-					row.NIS).Scan(&dup)
-			} else {
-				err = tx.QueryRow(ctx, `
-					SELECT EXISTS(SELECT 1 FROM students
-						WHERE lower(trim(name))=lower(trim($1)) AND class_id=$2
-						  AND status='active' AND is_guest=false AND merged_into_id IS NULL)`,
-					row.Name, classID).Scan(&dup)
-			}
-			if err != nil {
-				return err
-			}
-			if dup {
-				skipped++
-				continue
-			}
-			targets = append(targets, target{row: row, class: classID})
-		}
-
-		for _, t := range targets {
-			card, err := insertImportStudentSafe(ctx, tx, tenantID, t.row, t.class)
-			if err != nil {
-				return err
-			}
-			created++
-			loginCards = append(loginCards, *card)
-		}
-		return auditTx(ctx, tx, tenantID, actorID, "student.import", "student", "",
-			map[string]any{"created": created, "skipped": skipped})
-	})
+		return json.Marshal(map[string]any{"data": map[string]any{
+			"created": result.created, "skipped": result.skipped, "login_cards": result.loginCards,
+		}})
+	}
+	response, replayed, err := runStudentImportIdempotency(
+		ctx, runTx, crypto, scope, studentImportResponseRetention, prepare, finalize,
+	)
 	if err != nil {
 		httpx.Error(w, err)
 		return
 	}
-	if loginCards == nil {
-		loginCards = []loginCard{}
+	if len(response) == 0 {
+		httpx.Error(w, httpx.NewErr(http.StatusInternalServerError, "IDEMPOTENCY_RESPONSE_INVALID", "Respons import tidak tersedia"))
+		return
 	}
-	httpx.OK(w, map[string]any{"data": map[string]any{
-		"created": created, "skipped": skipped, "login_cards": loginCards,
-	}})
+	writeStudentImportResponse(w, response, replayed)
 }
 
-// insertImportStudentSafe: siswa hasil import; savepoint menangani bentrok
-// indeks unik global (kode/username lintas tenant) dengan regenerasi.
+func readStudentImportCommitBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
+	r.Body = http.MaxBytesReader(w, r.Body, studentImportCommitBodyMaxBytes)
+	body, readErr := io.ReadAll(r.Body)
+	_ = r.Body.Close()
+	// validateReq memakai decoder/batas yang sama pada body yang dipulihkan.
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	if readErr != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(readErr, &maxErr) {
+			return nil, httpx.NewErr(http.StatusRequestEntityTooLarge, "BODY_TOO_LARGE", "Data terlalu besar (maks 5 MB)")
+		}
+		return nil, httpx.NewErr(http.StatusBadRequest, "BAD_REQUEST", "Body JSON tidak valid")
+	}
+	return body, nil
+}
+
+func writeStudentImportResponse(w http.ResponseWriter, response []byte, replayed bool) {
+	w.Header().Set("Content-Type", "application/json")
+	if replayed {
+		w.Header().Set("Idempotency-Replayed", "true")
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(response)
+	_, _ = w.Write([]byte("\n"))
+}
+
+type importResult struct {
+	created    int
+	skipped    int
+	loginCards []loginCard
+}
+
+// executeStudentImportTx mempertahankan batching, pengecekan kuota dalam
+// transaksi, class access, duplicate filter, dan audit pada jalur lama.
+func executeStudentImportTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	tenantID, actorID string,
+	maxStudents int,
+	access classAccess,
+	valid []importCommitRow,
+	skipped int,
+	credentials []preparedImportCredential,
+) (importResult, error) {
+	result := importResult{skipped: skipped, loginCards: make([]loginCard, 0, len(valid))}
+	if len(credentials) != len(valid) {
+		return result, httpx.NewErr(http.StatusInternalServerError, "IMPORT_CREDENTIAL_INVALID", "Credential import tidak lengkap; import dibatalkan")
+	}
+	// maxStudents/access dari prepare hanya snapshot fail-fast. Timpa dengan
+	// hasil guard final setelah tenant->actor lock; jangan memakai snapshot
+	// sebelum Argon2 untuk keputusan kuota atau class restriction.
+	authorization, err := lockStudentWriteAuthorization(ctx, tx, tenantID, actorID)
+	if err != nil {
+		return result, err
+	}
+	maxStudents = authorization.maxStudents
+	access = authorization.access
+	current := authorization.currentStudents
+	remaining := maxStudents - current
+	if len(valid) > remaining {
+		return result, quotaExceededErr(remaining, len(valid))
+	}
+
+	classIDs := map[string]string{} // lower(name) -> id
+	targets := make([]importTarget, 0, len(valid))
+	for i, row := range valid {
+		key := lowerKey(row.ClassName)
+		classID, ok := classIDs[key]
+		if !ok {
+			var err error
+			classID, err = ensureClassTx(ctx, tx, tenantID, row.ClassName, access.allowed)
+			if err != nil {
+				return result, err
+			}
+			classIDs[key] = classID
+		}
+		targets = append(targets, importTarget{row: row, class: classID, credential: credentials[i]})
+	}
+
+	filtered, duplicates, err := filterImportTargetsTx(ctx, tx, targets, access)
+	if err != nil {
+		return result, err
+	}
+	result.skipped += duplicates
+	for _, target := range filtered {
+		card, err := insertImportStudentSafePrepared(ctx, tx, tenantID, target.row, target.class, target.credential)
+		if err != nil {
+			return result, err
+		}
+		result.created++
+		result.loginCards = append(result.loginCards, *card)
+	}
+	if err := auditTx(ctx, tx, tenantID, actorID, "student.import", "student", "",
+		map[string]any{"created": result.created, "skipped": result.skipped}); err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+type preparedImportCredential struct {
+	passwordHash string
+	tempPassword string
+}
+
+type importTarget struct {
+	row        importCommitRow
+	class      string
+	credential preparedImportCredential
+}
+
+func validateImportCommitRows(rows []importCommitRow) ([]importCommitRow, int) {
+	valid := make([]importCommitRow, 0, len(rows))
+	skipped := 0
+	dc := newDupChecker()
+	for _, row := range rows {
+		name := strings.TrimSpace(row.Name)
+		gender, okGender := normalizeGender(row.Gender)
+		className := strings.TrimSpace(row.ClassName)
+		nis := strings.TrimSpace(row.NIS)
+		if len([]rune(name)) < 3 || !okGender || className == "" {
+			skipped++
+			continue
+		}
+		if _, dup := dc.check(name, className, nis); dup {
+			skipped++
+			continue
+		}
+		valid = append(valid, importCommitRow{Name: name, Gender: gender, ClassName: className, NIS: nis})
+	}
+	return valid, skipped
+}
+
+func prepareImportCredential(ctx context.Context) (preparedImportCredential, error) {
+	tempPassword, err := randomPassword()
+	if err != nil {
+		return preparedImportCredential{}, err
+	}
+	hash, err := auth.HashPasswordContext(ctx, tempPassword)
+	if err != nil {
+		return preparedImportCredential{}, err
+	}
+	return preparedImportCredential{passwordHash: hash, tempPassword: tempPassword}, nil
+}
+
+// prepareImportHashes memakai indeks atomik agar tidak ada goroutine feeder yang
+// bocor saat context dibatalkan. Global Argon2 limiter tetap menjadi batas akhir
+// konsumsi memori lintas seluruh request dalam proses.
+func prepareImportHashes(ctx context.Context, rows []importCommitRow, concurrency int) ([]preparedImportCredential, error) {
+	out := make([]preparedImportCredential, len(rows))
+	if len(rows) == 0 {
+		return out, nil
+	}
+	if concurrency <= 0 {
+		concurrency = 2
+	}
+	if concurrency > 64 {
+		concurrency = 64
+	}
+	if concurrency > len(rows) {
+		concurrency = len(rows)
+	}
+	workerCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	var errOnce sync.Once
+	var firstErr error
+	wg.Add(concurrency)
+	for i := 0; i < concurrency; i++ {
+		go func() {
+			defer wg.Done()
+			for workerCtx.Err() == nil {
+				index := int(next.Add(1)) - 1
+				if index >= len(rows) {
+					return
+				}
+				credential, err := prepareImportCredential(workerCtx)
+				if err != nil {
+					errOnce.Do(func() {
+						firstErr = err
+						cancel()
+					})
+					return
+				}
+				out[index] = credential
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+const importLookupChunk = 100
+
+func filterImportTargetsTx(ctx context.Context, tx pgx.Tx, targets []importTarget, access classAccess) ([]importTarget, int, error) {
+	filtered := make([]importTarget, 0, len(targets))
+	duplicates := 0
+	for start := 0; start < len(targets); start += importLookupChunk {
+		end := start + importLookupChunk
+		if end > len(targets) {
+			end = len(targets)
+		}
+		chunk := targets[start:end]
+		nisValues := []string{}
+		nameValues := []string{}
+		classValues := []string{}
+		for _, target := range chunk {
+			if target.row.NIS != "" {
+				nisValues = append(nisValues, target.row.NIS)
+			} else {
+				nameValues = append(nameValues, lowerKey(target.row.Name))
+				classValues = append(classValues, target.class)
+			}
+		}
+		existingNIS := map[string]struct{}{}
+		existingNames := map[string]struct{}{}
+		var err error
+		if len(nisValues) > 0 {
+			existingNIS, err = existingImportNIS(ctx, tx, nisValues, access)
+			if err != nil {
+				return nil, 0, err
+			}
+		}
+		if len(nameValues) > 0 {
+			existingNames, err = existingImportNames(ctx, tx, nameValues, classValues)
+			if err != nil {
+				return nil, 0, err
+			}
+		}
+		for _, target := range chunk {
+			duplicate := false
+			if target.row.NIS != "" {
+				_, duplicate = existingNIS[target.row.NIS]
+			} else {
+				_, duplicate = existingNames[lowerKey(target.row.Name)+"|"+lowerKey(target.class)]
+			}
+			if duplicate {
+				duplicates++
+				continue
+			}
+			filtered = append(filtered, target)
+		}
+	}
+	return filtered, duplicates, nil
+}
+
+func existingImportNIS(ctx context.Context, tx pgx.Tx, values []string, access classAccess) (map[string]struct{}, error) {
+	query := `SELECT nis FROM students WHERE nis=ANY($1::text[])
+		AND status='active' AND is_guest=false AND merged_into_id IS NULL`
+	args := []any{values}
+	if access.restricted {
+		query += ` AND class_id::text=ANY($2::text[])`
+		args = append(args, access.idList())
+	}
+	rows, err := tx.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]struct{}{}
+	for rows.Next() {
+		var nis string
+		if err := rows.Scan(&nis); err != nil {
+			return nil, err
+		}
+		out[nis] = struct{}{}
+	}
+	return out, rows.Err()
+}
+
+func existingImportNames(ctx context.Context, tx pgx.Tx, names, classes []string) (map[string]struct{}, error) {
+	rows, err := tx.Query(ctx, `SELECT lower(trim(name)), class_id::text FROM students
+		WHERE class_id::text=ANY($1::text[]) AND lower(trim(name))=ANY($2::text[])
+		  AND status='active' AND is_guest=false AND merged_into_id IS NULL`, classes, names)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]struct{}{}
+	for rows.Next() {
+		var name, classID string
+		if err := rows.Scan(&name, &classID); err != nil {
+			return nil, err
+		}
+		out[lowerKey(name)+"|"+lowerKey(classID)] = struct{}{}
+	}
+	return out, rows.Err()
+}
+
+// insertImportStudentSafe: wrapper compat; jalur produksi memakai varian
+// Prepared agar Argon2 tidak pernah berjalan di dalam transaksi import.
 func insertImportStudentSafe(ctx context.Context, tx pgx.Tx, tenantID string, row importCommitRow, classID string) (*loginCard, error) {
+	credential, err := prepareImportCredential(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return insertImportStudentSafePrepared(ctx, tx, tenantID, row, classID, credential)
+}
+
+func insertImportStudentSafePrepared(ctx context.Context, tx pgx.Tx, tenantID string, row importCommitRow, classID string, credential preparedImportCredential) (*loginCard, error) {
 	for attempt := 0; attempt < 3; attempt++ {
 		sp := "sp_imp_" + itoa(attempt)
 		if _, err := tx.Exec(ctx, "SAVEPOINT "+sp); err != nil {
 			return nil, err
 		}
-		card, err := insertImportStudent(ctx, tx, tenantID, row, classID)
+		card, err := insertImportStudentPrepared(ctx, tx, tenantID, row, classID, credential)
 		if err == nil {
 			if _, err := tx.Exec(ctx, "RELEASE SAVEPOINT "+sp); err != nil {
 				return nil, err
@@ -256,15 +551,25 @@ func insertImportStudentSafe(ctx context.Context, tx pgx.Tx, tenantID string, ro
 			if _, rbErr := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT "+sp); rbErr != nil {
 				return nil, rbErr
 			}
-			continue // coba kode/username baru
+			continue // kode/username baru; hash Argon2 tidak dihitung ulang
 		}
 		return nil, err
 	}
 	return nil, httpx.NewErr(409, "CONFLICT", "Gagal menghasilkan kode/username unik, coba lagi")
 }
 
-// insertImportStudent: satu siswa hasil import (+ baris awal riwayat kelas).
+// insertImportStudent: wrapper compat untuk pemanggil lama.
 func insertImportStudent(ctx context.Context, tx pgx.Tx, tenantID string, row importCommitRow, classID string) (*loginCard, error) {
+	credential, err := prepareImportCredential(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return insertImportStudentPrepared(ctx, tx, tenantID, row, classID, credential)
+}
+
+// insertImportStudentPrepared menulis satu siswa dengan hash yang sudah dihitung
+// di luar transaksi (+ baris awal riwayat kelas).
+func insertImportStudentPrepared(ctx context.Context, tx pgx.Tx, tenantID string, row importCommitRow, classID string, credential preparedImportCredential) (*loginCard, error) {
 	suf, err := randomFrom(codeAlphabet, 6)
 	if err != nil {
 		return nil, err
@@ -282,19 +587,11 @@ func insertImportStudent(ctx context.Context, tx pgx.Tx, tenantID string, row im
 		return nil, err
 	}
 	username := base + sufU
-	tempPwd, err := randomPassword()
-	if err != nil {
-		return nil, err
-	}
-	hash, err := auth.HashPassword(tempPwd)
-	if err != nil {
-		return nil, err
-	}
 	var id string
 	if err := tx.QueryRow(ctx, `
 		INSERT INTO students(tenant_id, student_code, nis, name, gender, class_id, username, password_hash)
 		VALUES ($1,$2,NULLIF($3,''),$4,$5,NULLIF($6,'')::uuid,$7,$8)
-		RETURNING id::text`, tenantID, code, row.NIS, row.Name, row.Gender, classID, username, hash).Scan(&id); err != nil {
+		RETURNING id::text`, tenantID, code, row.NIS, row.Name, row.Gender, classID, username, credential.passwordHash).Scan(&id); err != nil {
 		return nil, err
 	}
 	if classID != "" {
@@ -304,20 +601,56 @@ func insertImportStudent(ctx context.Context, tx pgx.Tx, tenantID string, row im
 			return nil, err
 		}
 	}
-	return &loginCard{Name: row.Name, ClassName: row.ClassName, Username: username, TempPassword: tempPwd}, nil
+	return &loginCard{Name: row.Name, ClassName: row.ClassName, Username: username, TempPassword: credential.tempPassword}, nil
 }
 
-// ensureClassTx: ambil kelas by nama (yang tidak diarsip diprioritaskan) atau buat baru.
-func ensureClassTx(ctx context.Context, tx pgx.Tx, tenantID, name string) (string, error) {
+// ensureClassTx: ambil kelas by nama atau buat baru. Map nil berarti pemanggil
+// tidak dibatasi; teacher terbatas tidak boleh membuat/memakai kelas di luar map.
+func ensureClassTx(ctx context.Context, tx pgx.Tx, tenantID, name string, allowed ...map[string]struct{}) (string, error) {
+	allows := func(id string) bool {
+		if len(allowed) == 0 || allowed[0] == nil {
+			return true
+		}
+		_, ok := allowed[0][id]
+		return ok
+	}
+	deny := func() (string, error) {
+		return "", httpx.NewErr(403, "CLASS_RESTRICTED", "Kelas di luar batasan akun guru")
+	}
+	if len(allowed) > 0 && allowed[0] != nil {
+		ids := make([]string, 0, len(allowed[0]))
+		for id := range allowed[0] {
+			ids = append(ids, id)
+		}
+		var restrictedID string
+		// Nama kelas dapat berulang lintas academic_year. Pilih langsung ID yang
+		// diizinkan agar kelas lain dengan nama sama tidak memblokir/membocorkan.
+		err := tx.QueryRow(ctx, `SELECT id::text FROM classes
+			WHERE lower(name)=lower($1) AND id::text=ANY($2::text[])
+			ORDER BY archived ASC, created_at DESC LIMIT 1`, name, ids).Scan(&restrictedID)
+		if err == pgx.ErrNoRows {
+			return deny()
+		}
+		if err != nil {
+			return "", err
+		}
+		return restrictedID, nil
+	}
 	var id string
 	err := tx.QueryRow(ctx, `
 		SELECT id::text FROM classes WHERE lower(name)=lower($1)
 		ORDER BY archived ASC, created_at DESC LIMIT 1`, name).Scan(&id)
 	if err == nil {
+		if !allows(id) {
+			return deny()
+		}
 		return id, nil
 	}
 	if err != pgx.ErrNoRows {
 		return "", err
+	}
+	if len(allowed) > 0 && allowed[0] != nil {
+		return deny()
 	}
 	err = tx.QueryRow(ctx, `
 		INSERT INTO classes(tenant_id, name) VALUES ($1,$2)
@@ -333,61 +666,96 @@ func ensureClassTx(ctx context.Context, tx pgx.Tx, tenantID, name string) (strin
 	err = tx.QueryRow(ctx, `
 		SELECT id::text FROM classes WHERE lower(name)=lower($1)
 		ORDER BY archived ASC, created_at DESC LIMIT 1`, name).Scan(&id)
+	if err == nil && !allows(id) {
+		return deny()
+	}
 	return id, err
 }
 
 // ---------- Util baca berkas ----------
 
-// readImportFile: baca multipart "file" (xlsx atau csv) menjadi baris-baris mentah.
+// readImportFile: wrapper compat dengan batas default 10 MB/1000 baris.
 func readImportFile(r *http.Request) ([][]string, error) {
+	return readImportFileWithLimits(nil, r, maxStudentImportBytes, 1<<20, importMaxRows)
+}
+
+func readImportFileWithLimits(w http.ResponseWriter, r *http.Request, maxBytes, maxMemory int64, maxRows int) ([][]string, error) {
+	if maxRows <= 0 || maxRows > importMaxRows {
+		maxRows = importMaxRows
+	}
+	defer httpx.CleanupMultipart(r)
+	if err := httpx.ParseMultipartForm(w, r, maxBytes, maxMemory); err != nil {
+		return nil, err
+	}
 	file, header, err := r.FormFile("file")
 	if err != nil {
 		return nil, httpx.NewErr(400, "VALIDATION", "Berkas 'file' wajib diunggah")
 	}
 	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, 10<<20))
+	tmp, err := httpx.SpoolUpload(file, maxBytes, "flowcbt-students-*")
 	if err != nil {
-		return nil, httpx.NewErr(400, "BAD_REQUEST", "Gagal membaca berkas")
+		return nil, err
 	}
-	name := strings.ToLower(header.Filename)
+	defer httpx.CleanupTempFile(tmp)
+	name := ""
+	if header != nil {
+		name = strings.ToLower(header.Filename)
+	}
 	switch {
 	case strings.HasSuffix(name, ".csv"):
-		return parseCSVRows(data)
-	case strings.HasSuffix(name, ".xlsx") || isZip(data):
-		return parseXLSXRows(data)
+		return readCSVRows(tmp, maxRows)
+	case strings.HasSuffix(name, ".xlsx"):
+		return httpx.ReadXLSXRows(tmp.Name(), maxBytes, httpx.DefaultMaxOfficeUncompressedBytes, maxRows)
 	default:
-		return parseCSVRows(data)
+		magic := make([]byte, 4)
+		n, readErr := io.ReadFull(tmp, magic)
+		if readErr != nil && readErr != io.EOF && readErr != io.ErrUnexpectedEOF {
+			return nil, httpx.NewErr(400, "VALIDATION", "Gagal membaca berkas")
+		}
+		if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+			return nil, err
+		}
+		if isZip(magic[:n]) {
+			return httpx.ReadXLSXRows(tmp.Name(), maxBytes, httpx.DefaultMaxOfficeUncompressedBytes, maxRows)
+		}
+		return readCSVRows(tmp, maxRows)
 	}
 }
 
 func isZip(b []byte) bool {
-	return len(b) > 4 && b[0] == 'P' && b[1] == 'K' && (b[2] == 3 || b[2] == 5 || b[2] == 7)
+	return len(b) >= 4 && b[0] == 'P' && b[1] == 'K' && (b[2] == 3 || b[2] == 5 || b[2] == 7)
 }
 
-func parseXLSXRows(data []byte) ([][]string, error) {
-	f, err := excelize.OpenReader(bytes.NewReader(data))
+func parseXLSXRows(data []byte, rowLimits ...int) ([][]string, error) {
+	maxRows := importMaxRows
+	if len(rowLimits) > 0 {
+		maxRows = rowLimits[0]
+	}
+	if maxRows <= 0 || maxRows > importMaxRows {
+		maxRows = importMaxRows
+	}
+	tmp, err := httpx.SpoolUpload(bytes.NewReader(data), maxStudentImportBytes, "flowcbt-students-*.xlsx")
 	if err != nil {
-		return nil, httpx.NewErr(400, "VALIDATION", "Berkas Excel tidak dapat dibaca")
+		return nil, err
 	}
-	defer f.Close()
-	sheets := f.GetSheetList()
-	if len(sheets) == 0 {
-		return nil, httpx.NewErr(400, "VALIDATION", "Berkas Excel tidak memiliki sheet")
-	}
-	rows, err := f.GetRows(sheets[0])
+	defer httpx.CleanupTempFile(tmp)
+	rows, err := httpx.ReadXLSXRows(tmp.Name(), maxStudentImportBytes, httpx.DefaultMaxOfficeUncompressedBytes, maxRows)
 	if err != nil {
-		return nil, httpx.NewErr(400, "VALIDATION", "Berkas Excel tidak dapat dibaca")
-	}
-	if len(rows) > importMaxRows+1 {
-		return nil, httpx.NewErr(400, "VALIDATION", "Maksimal "+itoa(importMaxRows)+" baris per import")
+		return nil, httpx.NormalizeOfficeError(err)
 	}
 	return rows, nil
 }
 
 func parseCSVRows(data []byte) ([][]string, error) {
-	data = trimBOM(data)
-	// Deteksi delimiter pada baris pertama: titik-koma (Excel locale ID) atau koma.
-	head := data
+	return readCSVRows(bytes.NewReader(trimBOM(data)), importMaxRows)
+}
+
+func readCSVRows(input io.Reader, maxRows int) ([][]string, error) {
+	if maxRows <= 0 || maxRows > importMaxRows {
+		maxRows = importMaxRows
+	}
+	buffered := bufio.NewReader(input)
+	head, _ := buffered.Peek(64 << 10)
 	if i := indexByte(head, '\n'); i >= 0 {
 		head = head[:i]
 	}
@@ -395,16 +763,34 @@ func parseCSVRows(data []byte) ([][]string, error) {
 	if countByte(head, ';') > countByte(head, ',') {
 		sep = ';'
 	}
-	r := csv.NewReader(bytes.NewReader(data))
-	r.Comma = sep
-	r.FieldsPerRecord = -1
-	r.LazyQuotes = true
-	rows, err := r.ReadAll()
-	if err != nil {
-		return nil, httpx.NewErr(400, "VALIDATION", "Berkas CSV tidak dapat dibaca")
-	}
-	if len(rows) > importMaxRows+1 {
-		return nil, httpx.NewErr(400, "VALIDATION", "Maksimal "+itoa(importMaxRows)+" baris per import")
+	reader := csv.NewReader(buffered)
+	reader.Comma = sep
+	reader.FieldsPerRecord = -1
+	reader.LazyQuotes = true
+	rows := make([][]string, 0, 128)
+	for {
+		record, err := reader.Read()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, httpx.NewErr(400, "VALIDATION", "Berkas CSV tidak dapat dibaca")
+		}
+		if len(rows) >= maxRows+1 {
+			return nil, httpx.NewErr(400, "VALIDATION", "Maksimal "+itoa(maxRows)+" baris per import")
+		}
+		if len(record) > httpx.MaxImportColumns {
+			return nil, httpx.NewErr(400, "VALIDATION", "Jumlah kolom import melebihi batas")
+		}
+		if len(rows) == 0 && len(record) > 0 {
+			record[0] = strings.TrimPrefix(record[0], "\uFEFF")
+		}
+		for _, cell := range record {
+			if len(cell) > httpx.MaxImportCellBytes {
+				return nil, httpx.NewErr(413, "BODY_TOO_LARGE", "Ukuran sel import melebihi batas")
+			}
+		}
+		rows = append(rows, record)
 	}
 	return rows, nil
 }

@@ -22,6 +22,12 @@ import {
 } from 'react'
 import { autoCapitalize, renderText, sanitizeRich } from '@/lib/sanitize'
 import { IconEraser } from '@/components/icons'
+import { loadRichContentMedia } from './richContentMedia'
+import {
+  prepareRichContentHtml,
+  RICH_MEDIA_ERROR_ATTRIBUTE,
+  RICH_MEDIA_SRC_ATTRIBUTE,
+} from './richContentUtils'
 
 type Cmd = 'bold' | 'italic' | 'underline' | 'superscript' | 'subscript'
 type ListKind = 'ol' | 'ul'
@@ -43,6 +49,21 @@ const SCRIPT_TOOLS: Array<{ cmd: Cmd; glyph: string; label: string; hint: string
 ]
 
 const EMPTY_BLOCK = '<p><br></p>'
+
+function hasEditorContent(el: HTMLElement): boolean {
+  return Boolean((el.textContent ?? '').trim() || el.querySelector('img,video,audio'))
+}
+
+/** Blob URL hanya untuk tampilan; simpan kembali src internal pada clone. */
+function serializeEditorContent(el: HTMLElement): string {
+  const clone = el.cloneNode(true) as HTMLElement
+  clone.querySelectorAll(`[${RICH_MEDIA_ERROR_ATTRIBUTE}]`).forEach(node => node.remove())
+  clone.querySelectorAll<HTMLImageElement>(`img[${RICH_MEDIA_SRC_ATTRIBUTE}]`).forEach(img => {
+    const source = img.getAttribute(RICH_MEDIA_SRC_ATTRIBUTE)
+    if (source) img.setAttribute('src', source)
+  })
+  return sanitizeRich(clone.innerHTML)
+}
 
 /* ----------------------------- bantuan DOM ----------------------------- */
 
@@ -313,8 +334,21 @@ export function RichEditor({
   const ref = useRef<HTMLDivElement | null>(null)
   const lastEmitted = useRef<string>('')
   const initialised = useRef(false)
+  const mediaCleanupRef = useRef<(() => void) | null>(null)
   const [pressed, setPressed] = useState<Partial<Record<Cmd | ListKind, boolean>>>({})
   const [isEmpty, setIsEmpty] = useState(!value)
+
+  function hydrateMedia(el: HTMLElement) {
+    mediaCleanupRef.current = loadRichContentMedia(el, { scope: 'staff' })
+  }
+
+  function setEditorContent(el: HTMLElement, nextValue: string) {
+    mediaCleanupRef.current?.()
+    mediaCleanupRef.current = null
+    // Netralkan src sebelum masuk ke contentEditable agar tidak ada request anonim.
+    el.innerHTML = prepareRichContentHtml(nextValue) || EMPTY_BLOCK
+    hydrateMedia(el)
+  }
 
   // hasil <b>/<i>/<u> (bukan <span style>), paragraf = <p>
   useLayoutEffect(() => {
@@ -330,28 +364,39 @@ export function RichEditor({
     if (!el) return
     if (!initialised.current) {
       initialised.current = true
-      el.innerHTML = value || EMPTY_BLOCK
+      setEditorContent(el, value)
       lastEmitted.current = value
-      setIsEmpty(!(el.textContent ?? '').trim())
+      setIsEmpty(!hasEditorContent(el))
       return
     }
     if (value === lastEmitted.current) return
-    if (value === sanitizeRich(el.innerHTML) || (!value && el.textContent === '')) {
+    if (value === serializeEditorContent(el) || (!value && el.textContent === '')) {
       lastEmitted.current = value
       return
     }
     if (document.activeElement === el && el.textContent !== '') return
-    el.innerHTML = value || EMPTY_BLOCK
+    setEditorContent(el, value)
     lastEmitted.current = value
-    setIsEmpty(!(el.textContent ?? '').trim())
+    setIsEmpty(!hasEditorContent(el))
   }, [value])
+
+  // Pada StrictMode, setup kedua tetap menghidrasi media setelah cleanup simulasi.
+  // Effect ini tidak bergantung pada value agar mengetik tidak memuat ulang gambar.
+  useEffect(() => {
+    const el = ref.current
+    if (el && !mediaCleanupRef.current) hydrateMedia(el)
+    return () => {
+      mediaCleanupRef.current?.()
+      mediaCleanupRef.current = null
+    }
+  }, [])
 
   const emit = useCallback(() => {
     const el = ref.current
     if (!el) return
-    const kosong = !(el.textContent ?? '').trim()
+    const kosong = !hasEditorContent(el)
     setIsEmpty(kosong)
-    const html = kosong ? '' : sanitizeRich(el.innerHTML)
+    const html = kosong ? '' : serializeEditorContent(el)
     if (html === lastEmitted.current) return
     lastEmitted.current = html
     onChange(html)
@@ -364,7 +409,7 @@ export function RichEditor({
    */
   const onInput = useCallback(() => {
     const el = ref.current
-    if (el && !(el.textContent ?? '').trim() && el.querySelector('ul,ol,table')) {
+    if (el && !hasEditorContent(el) && el.querySelector('ul,ol,table')) {
       el.innerHTML = EMPTY_BLOCK
       const p = el.firstElementChild
       caretTo(p ?? el, 0)
@@ -549,10 +594,10 @@ export function RichEditor({
       aria-label={label}
       aria-pressed={isOn}
       disabled={disabled}
-      onMouseDown={e => {
-        e.preventDefault() // jaga seleksi di kotak teks
-        onPick()
+      onMouseDown={event => {
+        event.preventDefault() // jaga seleksi; native button Enter/Space tetap memicu onClick
       }}
+      onClick={onPick}
     >
       {glyph}
     </button>
@@ -573,10 +618,10 @@ export function RichEditor({
           title="Hapus format"
           aria-label="Hapus format"
           disabled={disabled}
-          onMouseDown={e => {
-            e.preventDefault()
-            clearFormat()
+          onMouseDown={event => {
+            event.preventDefault()
           }}
+          onClick={clearFormat}
         >
           <IconEraser size={14} />
         </button>
@@ -587,6 +632,7 @@ export function RichEditor({
         className="rt-editor rich-text"
         style={{ minHeight }}
         role="textbox"
+        tabIndex={disabled ? -1 : 0}
         aria-multiline="true"
         aria-label={ariaLabel}
         aria-disabled={disabled || undefined}

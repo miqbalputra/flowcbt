@@ -1,28 +1,30 @@
-// Service worker FlowCBT (injectManifest) — precache PWA + push notification.
-// Dulu generateSW (workbox penuh), kini injectManifest supaya event 'push' &
-// 'notificationclick' bisa ditangani manual. Konfigurasi precache & runtime
-// caching sengaja sama dengan versi generateSW sebelumnya.
+/// <reference lib="webworker" />
+// Service worker FlowCBT (injectManifest): precache shell statis + Web Push.
+// API/grading/result/attempt TIDAK pernah di-runtime-cache. Paket soal untuk
+// offline disimpan eksplisit di IndexedDB per akun, bukan CacheStorage bersama.
 import { cleanupOutdatedCaches, createHandlerBoundToURL, precacheAndRoute } from 'workbox-precaching'
 import { NavigationRoute, registerRoute } from 'workbox-routing'
-import { NetworkFirst } from 'workbox-strategies'
-import { ExpirationPlugin } from 'workbox-expiration'
+import { NetworkOnly } from 'workbox-strategies'
 
 declare const self: any
 
 precacheAndRoute(self.__WB_MANIFEST)
+// Lifecycle natural: tidak ada aktivasi/klaim paksa atau purge Cache API legacy.
+// cleanupOutdatedCaches hanya mendaftarkan hook aktivasi Workbox; worker baru
+// aktif setelah seluruh client lama ditutup, lalu precache usang boleh dibersihkan.
 cleanupOutdatedCaches()
 
-// navigasi offline → app shell
-registerRoute(new NavigationRoute(createHandlerBoundToURL('/index.html')))
+// Coordinated-deploy gate: worker versi lama yang masih mempunyai aktivasi paksa
+// harus drained dan diuji old/new E2E. Lifecycle ini bukan klaim rolling deploy aman.
 
-// cache paket soal & API GET pengerjaan agar halaman ujian terbuka saat offline
+// Navigasi aplikasi boleh memakai shell offline, tetapi URL API tidak boleh
+// jatuh ke index.html atau cache respons sensitif.
+registerRoute(new NavigationRoute(createHandlerBoundToURL('/index.html'), {
+  denylist: [/^\/api\//, /^\/api\/v1\//],
+}))
 registerRoute(
-  ({ url }: { url: URL }) =>
-    url.pathname.includes('/api/v1/student/exam-data/') || url.pathname.includes('/api/v1/attempts/'),
-  new NetworkFirst({
-    cacheName: 'flowcbt-attempt',
-    plugins: [new ExpirationPlugin({ maxEntries: 30, maxAgeSeconds: 3600 })],
-  }),
+  ({ url }: { url: URL }) => url.pathname.startsWith('/api/'),
+  new NetworkOnly(),
   'GET',
 )
 
@@ -36,20 +38,25 @@ self.addEventListener('push', (event: any) => {
       icon: '/pwa-192.png',
       badge: '/pwa-192.png',
       tag: d.tag || 'flowcbt',
-      data: { url: d.url || '/' },
+      data: { url: d.url || '/s/login' },
     }),
   )
 })
 
 self.addEventListener('notificationclick', (event: any) => {
   event.notification.close()
-  const url: string = event.notification.data?.url || '/'
+  const requested: string = event.notification.data?.url || '/s/login'
+  let url = '/s/login'
+  try {
+    const parsed = new URL(requested, self.location.origin)
+    if (parsed.origin === self.location.origin) url = `${parsed.pathname}${parsed.search}${parsed.hash}`
+  } catch { /* fallback login */ }
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((list: any[]) => {
-      for (const c of list) {
-        if ('focus' in c) {
-          void c.navigate(url)
-          return c.focus()
+      for (const client of list) {
+        if ('focus' in client) {
+          void client.navigate(url)
+          return client.focus()
         }
       }
       return self.clients.openWindow(url)

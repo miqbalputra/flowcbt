@@ -1,46 +1,16 @@
 // Laporan real-time (FR-9.1): daftar ujian yang sedang berjalan
 // Update real-time via SSE (FR-9.3); bila SSE gagal → polling tetap jalan.
-import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from 'react-router-dom'
-import { api } from '@/lib/api'
-import { useLiveStream, type LiveStreamStatus } from '@/lib/useLiveStream'
+import { LiveStatusBadge } from '@/components/LiveStatusBadge'
+import { useLiveReportList } from '@/lib/useLiveReportList'
 import { Donut, EmptyState, ErrorBox, PageHeader, Panel, ProgressBar, SkeletonRows, StatCard } from '../ui'
-import { asDict, asList, fmtDuration, unwrap } from '../types'
+import { asDict, asList, fmtDuration } from '../types'
 import { IconChart2, IconCheck, IconClock, IconPlay, IconRight, IconStudents } from '@/components/icons'
-
-/** Indikator sumber data: SSE hidup, menyambung, atau fallback polling. */
-const LIVE_BADGE: Record<LiveStreamStatus, { label: string; cls: string }> = {
-  live: { label: 'Real-time', cls: 'border-success-line bg-success-soft text-success' },
-  connecting: { label: 'Menyambung…', cls: 'border-warn-line bg-warn-soft text-warn' },
-  polling: { label: 'Polling 30 dtk', cls: 'border-border bg-canvas text-muted' },
-}
-
-function LiveBadge({ status }: { status: LiveStreamStatus }) {
-  const b = LIVE_BADGE[status]
-  return (
-    <span className={`badge border ${b.cls}`}>
-      <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-current" />
-      {b.label}
-    </span>
-  )
-}
 
 export default function ReportsLive() {
   const nav = useNavigate()
-  const qc = useQueryClient()
-
-  // Real-time: snapshot SSE → perbarui cache query (data sama bentuknya).
-  const liveStatus = useLiveStream('/reports/live/stream', {}, data => {
-    qc.setQueryData(['reports', 'live'], data)
-  })
-
-  const live = useQuery({
-    queryKey: ['reports', 'live'],
-    queryFn: async () => unwrap(await api('/reports/live')),
-    // polling jeda saat SSE hidup (hindari muat ganda, FR-9.3)
-    refetchInterval: liveStatus === 'live' ? false : 30_000,
-  })
-
+  // Satu aliran data bersama dengan Dashboard dan indeks Laporan.
+  const { liveStatus, ...live } = useLiveReportList()
   const rows = live.isLoading ? [] : live.isError ? [] : asList(live.data)
   const ready = !live.isLoading && !live.isError
   const stat = (n: number) => (ready ? String(n) : '—')
@@ -72,7 +42,7 @@ export default function ReportsLive() {
         title="Laporan Live"
         desc="Ujian yang sedang berjalan — klik untuk memantau per siswa."
         icon={<IconChart2 size={18} />}
-        action={<LiveBadge status={liveStatus} />}
+        action={<LiveStatusBadge status={liveStatus} />}
       />
 
       <div className="grid grid-cols-2 gap-2.5 sm:gap-3 lg:grid-cols-4">
@@ -224,7 +194,7 @@ export default function ReportsLive() {
                 </div>
                 <p className="hint">
                   Hitungan gabungan dari {rows.length} ujian berjalan; diperbarui otomatis
-                  {liveStatus === 'live' ? ' lewat koneksi real-time.' : ' setiap 30 detik.'}
+                  {liveStatus === 'live' ? ' tanpa perlu memuat ulang halaman.' : ' setiap 30 detik.'}
                 </p>
               </div>
             </Panel>

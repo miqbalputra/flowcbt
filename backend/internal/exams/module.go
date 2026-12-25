@@ -50,6 +50,10 @@ func (m *Module) Routes(r chi.Router) {
 	// ---- Staf: kelola ujian & pemantauan (owner/teacher/superadmin) ----
 	r.Route("/exams", func(r chi.Router) {
 		r.Use(httpmw.RequireAuth(m.a.Cfg.JWTSecret, "owner", "teacher", "superadmin"))
+		// Defense-in-depth selain filter role pada RequireAuth: middleware ini
+		// juga menolak claims siswa bila router pernah dipasang ulang dengan
+		// konfigurasi yang lebih longgar.
+		r.Use(httpmw.RequireRole("owner", "teacher", "superadmin"))
 
 		r.Get("/", m.listExams)
 		r.Post("/", m.createExam)
@@ -69,7 +73,7 @@ func (m *Module) Routes(r chi.Router) {
 			r.Get("/attempts", m.listAttempts)
 			r.Post("/regrade", m.regrade)
 			r.Get("/cheating-report", m.cheatingReport)
-			r.Put("/cheating-decision", m.cheatingDecision)
+			r.Put("/cheating-decision", staffHandler(m.cheatingDecision))
 
 			r.Route("/participants/{studentID}", func(r chi.Router) {
 				r.Post("/extend-time", m.extendTime)
@@ -88,20 +92,27 @@ func (m *Module) Routes(r chi.Router) {
 	})
 
 	// ---- Alias top-level /attempts (PRD §9): klien CBT siswa ----
-	r.Route("/attempts", func(r chi.Router) {
-		r.Use(httpmw.RequireAuth(m.a.Cfg.JWTSecret, "student", "owner", "teacher", "superadmin"))
-		r.Route("/{attemptID}", func(r chi.Router) {
+	// Alias pengerjaan hanya untuk JWT student; ownership SID tetap dicek di
+	// handler. Staf memakai group route staf terotorisasi di bawah, bukan
+	// menyamar sebagai siswa melalui alias ini.
+	r.Group(func(r chi.Router) {
+		r.Use(httpmw.RequireAuth(m.a.Cfg.JWTSecret, "student"))
+		r.Route("/attempts/{attemptID}", func(r chi.Router) {
 			r.Get("/", m.getAttempt)
+			r.Get("/status", m.getAttemptStatus)
 			r.Post("/answers:sync", m.syncAnswers)
 			r.Post("/submit", m.submitAttempt)
 			r.Post("/violations", m.reportViolation)
 			r.Post("/snapshots", m.uploadSnapshot)
 			r.Get("/result", m.getResult)
-			// staf:
-			r.Get("/grading", m.getGrading)
-			r.Put("/answers/{questionID}/score", m.putAnswerScore)
-			r.Put("/cheating-decision", m.attemptCheatingDecision)
 		})
+	})
+	r.Group(func(r chi.Router) {
+		r.Use(httpmw.RequireAuth(m.a.Cfg.JWTSecret, "owner", "teacher", "superadmin"))
+		r.Use(httpmw.RequireRole("owner", "teacher", "superadmin"))
+		r.Get("/attempts/{attemptID}/grading", m.getGrading)
+		r.Put("/attempts/{attemptID}/answers/{questionID}/score", m.putAnswerScore)
+		r.Put("/attempts/{attemptID}/cheating-decision", m.attemptCheatingDecision)
 	})
 
 	// ---- Siswa: klien CBT (M6/M7) ----
@@ -115,6 +126,7 @@ func (m *Module) Routes(r chi.Router) {
 
 		r.Route("/attempts/{attemptID}", func(r chi.Router) {
 			r.Get("/", m.getAttempt)
+			r.Get("/status", m.getAttemptStatus)
 			r.Post("/answers:sync", m.syncAnswers)
 			r.Post("/submit", m.submitAttempt)
 			r.Post("/violations", m.reportViolation)

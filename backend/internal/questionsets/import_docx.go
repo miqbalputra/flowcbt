@@ -34,19 +34,30 @@ import (
 const maxDocxBytes = 20 << 20
 
 var (
-	reQ      = regexp.MustCompile(`^(\d{1,3})[.)]\s+(.*)$`)
-	reOpt    = regexp.MustCompile(`^([A-Ea-e])[.)]\s+(.*)$`)
-	reKunci  = regexp.MustCompile(`(?i)^(?:kunci(?:\s+jawaban)?|jawaban|answer)\s*[:\-]?\s*(.+)$`)
-	reBahas  = regexp.MustCompile(`(?i)^(?:pembahasan|bahasan|explanation)\s*[:\-]?\s*(.*)$`)
-	reTipe   = regexp.MustCompile(`(?i)^tipe\s*[:\-]\s*([a-z_]+)\s*$`)
-	rePoin   = regexp.MustCompile(`(?i)^poin\s*[:\-]\s*([\d]+(?:[.,]\d+)?)\s*$`)
+	reQ     = regexp.MustCompile(`^(\d{1,3})[.)]\s+(.*)$`)
+	reOpt   = regexp.MustCompile(`^([A-Ea-e])[.)]\s+(.*)$`)
+	reKunci = regexp.MustCompile(`(?i)^(?:kunci(?:\s+jawaban)?|jawaban|answer)\s*[:\-]?\s*(.+)$`)
+	reBahas = regexp.MustCompile(`(?i)^(?:pembahasan|bahasan|explanation)\s*[:\-]?\s*(.*)$`)
+	reTipe  = regexp.MustCompile(`(?i)^tipe\s*[:\-]\s*([a-z_]+)\s*$`)
+	rePoin  = regexp.MustCompile(`(?i)^poin\s*[:\-]\s*([\d]+(?:[.,]\d+)?)\s*$`)
 )
 
-// docxParagraphs membaca word/document.xml dari arsip zip .docx → teks per paragraf.
+const (
+	maxDocxXMLBytes   = 64 << 20
+	maxDocxParagraphs = 100000
+)
+
+// docxParagraphs mempertahankan helper lama untuk test/pemanggil package.
 func docxParagraphs(data []byte) ([]string, error) {
-	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	return docxParagraphsReader(bytes.NewReader(data), int64(len(data)))
+}
+
+// docxParagraphsReader memvalidasi seluruh ZIP lalu streaming document.xml.
+// Tidak ada io.ReadAll terhadap compressed file maupun XML yang dapat mengembang.
+func docxParagraphsReader(reader io.ReaderAt, size int64) ([]string, error) {
+	zr, err := httpx.ValidateZip(reader, size, httpx.ZipLimits{MaxCompressedBytes: maxDocxBytes, MaxUncompressedBytes: maxDocxXMLBytes})
 	if err != nil {
-		return nil, fmt.Errorf("bukan berkas .docx valid: %w", err)
+		return nil, err
 	}
 	var doc *zip.File
 	for _, f := range zr.File {
@@ -58,17 +69,17 @@ func docxParagraphs(data []byte) ([]string, error) {
 	if doc == nil {
 		return nil, errors.New("berkas .docx tidak memuat word/document.xml")
 	}
+	if doc.UncompressedSize64 > maxDocxXMLBytes {
+		return nil, httpx.NewErr(http.StatusRequestEntityTooLarge, "BODY_TOO_LARGE", "document.xml melebihi batas uncompressed")
+	}
 	rc, err := doc.Open()
 	if err != nil {
 		return nil, err
 	}
 	defer rc.Close()
-	raw, err := io.ReadAll(io.LimitReader(rc, 64<<20))
-	if err != nil {
-		return nil, err
-	}
-	dec := xml.NewDecoder(bytes.NewReader(raw))
-	paras := []string{}
+	limited := &io.LimitedReader{R: rc, N: maxDocxXMLBytes + 1}
+	dec := xml.NewDecoder(limited)
+	paras := make([]string, 0, 128)
 	var cur strings.Builder
 	inP, inT := false, false
 	for {
@@ -108,11 +119,17 @@ func docxParagraphs(data []byte) ([]string, error) {
 				inT = false
 			case "p":
 				if inP {
+					if len(paras) >= maxDocxParagraphs {
+						return nil, httpx.NewErr(http.StatusRequestEntityTooLarge, "BODY_TOO_LARGE", "Jumlah paragraf DOCX melebihi batas")
+					}
 					paras = append(paras, cur.String())
 					inP = false
 				}
 			}
 		}
+	}
+	if limited.N <= 0 {
+		return nil, httpx.NewErr(http.StatusRequestEntityTooLarge, "BODY_TOO_LARGE", "document.xml melebihi batas uncompressed")
 	}
 	return paras, nil
 }
@@ -206,9 +223,17 @@ func (m *Module) importDocx(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxDocxBytes+(1<<20))
-	if err := r.ParseMultipartForm(8 << 20); err != nil {
-		httpx.Error(w, httpx.NewErr(http.StatusBadRequest, "VALIDATION", "Form tidak valid atau berkas melebihi 20 MB"))
+	maxBytes := int64(maxDocxBytes)
+	if configured := m.a.Cfg.UploadMaxBytes; configured > 0 && configured < maxBytes {
+		maxBytes = configured
+	}
+	maxMemory := m.a.Cfg.UploadMultipartMemoryBytes
+	if maxMemory <= 0 {
+		maxMemory = 1 << 20
+	}
+	defer httpx.CleanupMultipart(r)
+	if err := httpx.ParseMultipartForm(w, r, maxBytes, maxMemory); err != nil {
+		httpx.Error(w, err)
 		return
 	}
 	file, header, err := r.FormFile("file")
@@ -219,11 +244,6 @@ func (m *Module) importDocx(w http.ResponseWriter, r *http.Request) {
 	defer file.Close()
 	if !strings.HasSuffix(strings.ToLower(header.Filename), ".docx") {
 		httpx.Error(w, httpx.NewErr(http.StatusBadRequest, "VALIDATION", "Berkas harus .docx (Word)"))
-		return
-	}
-	data, err := io.ReadAll(io.LimitReader(file, maxDocxBytes+1))
-	if err != nil || len(data) > maxDocxBytes {
-		httpx.Error(w, httpx.NewErr(http.StatusBadRequest, "VALIDATION", "Berkas terlalu besar (batas 20 MB)"))
 		return
 	}
 	var req struct {
@@ -239,12 +259,36 @@ func (m *Module) importDocx(w http.ResponseWriter, r *http.Request) {
 			Message: "subject_name & title wajib diisi", Details: validationDetails(err)})
 		return
 	}
-	paras, err := docxParagraphs(data)
+	tmp, err := httpx.SpoolUpload(file, maxBytes, "flowcbt-docx-*.zip")
 	if err != nil {
-		httpx.Error(w, httpx.NewErr(http.StatusBadRequest, "DOCX_INVALID", err.Error()))
+		httpx.Error(w, err)
+		return
+	}
+	defer httpx.CleanupTempFile(tmp)
+	stat, err := tmp.Stat()
+	if err != nil {
+		httpx.Error(w, err)
+		return
+	}
+	paras, err := docxParagraphsReader(tmp, stat.Size())
+	if err != nil {
+		var apiErr *httpx.APIError
+		if errors.As(err, &apiErr) {
+			httpx.Error(w, err)
+		} else {
+			httpx.Error(w, httpx.NewErr(http.StatusBadRequest, "DOCX_INVALID", err.Error()))
+		}
 		return
 	}
 	parsed, lineErrs := docxToTemplateRows(paras)
+	maxRows := m.a.Cfg.ImportMaxRows
+	if maxRows <= 0 || maxRows > 1000 {
+		maxRows = 1000
+	}
+	if len(parsed) > maxRows {
+		httpx.Error(w, httpx.NewErr(http.StatusBadRequest, "VALIDATION", "Jumlah soal import melebihi batas "+strconv.Itoa(maxRows)))
+		return
+	}
 	valid := []templateRow{}
 	for _, tr := range parsed {
 		if _, _, _, _, _, _, verr := tr.toQuestion(); verr != nil {

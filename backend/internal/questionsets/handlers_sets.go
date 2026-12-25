@@ -3,6 +3,7 @@ package questionsets
 import (
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"flowcbt/backend/internal/ctxinfo"
@@ -25,7 +26,7 @@ type saveSetReq struct {
 
 var allowedStatus = map[string]bool{"draft": true, "published": true, "archived": true}
 
-// GET /question-sets?status=&q=&subject=
+// GET /question-sets?status=&q=&subject=&limit=&cursor=
 func (m *Module) listSets(w http.ResponseWriter, r *http.Request) {
 	tenantID, ok := m.tenant(w, r)
 	if !ok {
@@ -37,19 +38,34 @@ func (m *Module) listSets(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, httpx.NewErr(http.StatusBadRequest, "VALIDATION", "status harus draft|published|archived"))
 		return
 	}
-	var sets []questionSet
+	limit := parseQuestionSetLimit(q.Get("limit"))
+	args := []any{status, search, subject}
+	cursorSQL := ""
+	if rawCursor := strings.TrimSpace(q.Get("cursor")); rawCursor != "" {
+		updatedAt, id, err := decodeQuestionSetCursor(rawCursor, status, search, subject)
+		if err != nil {
+			httpx.Error(w, err)
+			return
+		}
+		args = append(args, updatedAt, id)
+		cursorSQL = " AND (qs.updated_at, qs.id) < ($" + strconv.Itoa(len(args)-1) + "::timestamptz, $" + strconv.Itoa(len(args)) + "::uuid)"
+	}
+	// Satu baris ekstra menentukan next_cursor tanpa query count terpisah.
+	query := `
+		SELECT qs.id, qs.subject_name, qs.title, qs.description, qs.exam_code, qs.level_tag, qs.status,
+			qs.current_version,
+			(SELECT COUNT(1)::int FROM questions qq
+			 WHERE qq.question_set_id = qs.id AND qq.set_version_id IS NULL),
+			qs.updated_at
+		FROM question_sets qs
+		WHERE ($1 = '' OR qs.status = $1)
+		  AND ($2 = '' OR qs.title ILIKE '%'||$2||'%' OR qs.subject_name ILIKE '%'||$2||'%')
+		  AND ($3 = '' OR qs.subject_name = $3)` + cursorSQL + `
+		ORDER BY qs.updated_at DESC, qs.id DESC LIMIT ` + strconv.Itoa(limit+1)
+
+	sets := make([]questionSet, 0, limit+1)
 	err := m.a.DB.WithTenant(r.Context(), tenantID, func(tx pgx.Tx) error {
-		rows, err := tx.Query(r.Context(), `
-			SELECT qs.id, qs.subject_name, qs.title, qs.description, qs.exam_code, qs.level_tag, qs.status,
-				qs.current_version,
-				(SELECT COUNT(1)::int FROM questions qq
-				 WHERE qq.question_set_id = qs.id AND qq.set_version_id IS NULL),
-				qs.updated_at
-			FROM question_sets qs
-			WHERE ($1 = '' OR qs.status = $1)
-			  AND ($2 = '' OR qs.title ILIKE '%'||$2||'%' OR qs.subject_name ILIKE '%'||$2||'%')
-			  AND ($3 = '' OR qs.subject_name = $3)
-			ORDER BY qs.updated_at DESC LIMIT 200`, status, search, subject)
+		rows, err := tx.Query(r.Context(), query, args...)
 		if err != nil {
 			return err
 		}
@@ -68,7 +84,15 @@ func (m *Module) listSets(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, err)
 		return
 	}
-	okList(w, sets)
+	next := ""
+	if len(sets) > limit {
+		sets = sets[:limit]
+		last := sets[len(sets)-1]
+		next = encodeQuestionSetCursor(last.UpdatedAt, last.ID, status, search, subject)
+	}
+	httpx.OK(w, map[string]any{"data": sets, "meta": map[string]any{
+		"limit": limit, "next_cursor": next,
+	}})
 }
 
 // POST /question-sets — exam_code kosong digenerate otomatis "KD-"+6 (unik per tenant).

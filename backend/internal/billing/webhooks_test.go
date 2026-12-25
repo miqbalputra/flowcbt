@@ -32,10 +32,10 @@ func TestWebhookMayarFailClosedProduction(t *testing.T) {
 	}
 }
 
-// TestWebhookMayarFailOpenDevelopment — tanpa secret di development masih
-// diproses (simulasi lokal; syarat sukses jalur ini menempuh jalur tanpa DB:
-// status tak dikenal → default 'pending' → tidak menyentuh pool).
-func TestWebhookMayarFailOpenDevelopment(t *testing.T) {
+// TestWebhookMayarPublicDevelopmentFailClosedWithoutSecret — route publik
+// tetap wajib signature di development. Simulasi lokal hanya lewat endpoint
+// owner simulate-pay, bukan webhook tanpa autentikasi.
+func TestWebhookMayarPublicDevelopmentFailClosedWithoutSecret(t *testing.T) {
 	t.Setenv("MAYAR_WEBHOOK_SECRET", "")
 	cfg := &config.Config{Env: "development"}
 	m := Init(app.New(cfg, nil))
@@ -43,8 +43,8 @@ func TestWebhookMayarFailOpenDevelopment(t *testing.T) {
 		strings.NewReader(`{"external_id":"inv-1","status":"PENDING_WAITING_PAYMENT"}`))
 	rr := httptest.NewRecorder()
 	m.webhookMayar(rr, req)
-	if rr.Code != http.StatusOK {
-		t.Fatalf("development tanpa secret seharusnya 200 (simulasi), dapat %d (%s)", rr.Code, rr.Body.String())
+	if rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("webhook publik development tanpa secret harus 503, dapat %d (%s)", rr.Code, rr.Body.String())
 	}
 }
 

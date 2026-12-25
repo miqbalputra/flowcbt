@@ -20,11 +20,12 @@ import {
 } from '../ui'
 import { QuestionPreview } from './preview'
 import {
-  LETTERS, SCHOOL_LEVELS, QTYPES, asDict, asList, errMessage, qtypeIco, qtypeLabel,
+  LETTERS, SCHOOL_LEVELS, QTYPES, asDict, asList, errMessage, fmtTime, qtypeIco, qtypeLabel,
   unwrap, type Dict, type QType,
 } from '../types'
 import { autoCapitalize, escapeHtml, htmlToText, renderInline, renderRich } from '@/lib/sanitize'
 import { RichEditor } from '@/components/RichEditor'
+import { RichContent } from '@/components/RichContent'
 import {
   IconBank,
   IconBook,
@@ -591,7 +592,7 @@ export default function QsetEditor() {
               </span>
             ) : savedAt ? (
               <span className="qsaved">
-                <IconCheck size={12} /> Tersimpan {savedAt.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })}
+                <IconCheck size={12} /> Tersimpan {fmtTime(savedAt)} WIB
               </span>
             ) : null}
             {!isNew && (
@@ -733,9 +734,11 @@ export default function QsetEditor() {
                       onClick={() => setPreview({ q: { type: 'pg', body: String(s.content ?? ''), points: 0 }, stimulusHtml: '' })}
                     >
                       <div className="truncate text-[13px] font-semibold">{String(s.title ?? 'Wacana')}</div>
-                      <div
+                      <RichContent
+                        inline
+                        scope="staff"
                         className="mt-0.5 line-clamp-2 text-xs text-muted"
-                        dangerouslySetInnerHTML={{ __html: renderInline(String(s.content ?? '')) }}
+                        html={renderInline(String(s.content ?? ''))}
                       />
                     </button>
                     <button
@@ -937,9 +940,10 @@ export default function QsetEditor() {
                     <span className="mb-1 flex items-center gap-1 text-[10px] font-bold uppercase tracking-wide text-muted">
                       <IconBook size={11} /> Wacana
                     </span>
-                    <div
+                    <RichContent
+                      scope="staff"
                       className="rich-text text-[12px] leading-relaxed"
-                      dangerouslySetInnerHTML={{ __html: stimulus }}
+                      html={stimulus}
                     />
                   </div>
                 )}

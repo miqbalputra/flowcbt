@@ -1,0 +1,30 @@
+[Unit]
+Description=FlowCBT backup quiesce stop — hanya worker dan API fixed
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+Environment=QUIESCE_STATE_DIR=/var/lib/flowcbt-backup-quiesce
+StateDirectory=flowcbt-backup-quiesce
+StateDirectoryMode=0700
+ExecStart=/opt/flowcbt/bin/backup-db.sh --quiesce-stop
+TimeoutStartSec=60
+TimeoutStopSec=30
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=
+AmbientCapabilities=
+LockPersonality=true
+ReadWritePaths=/var/lib/flowcbt-backup-quiesce

@@ -1,74 +1,104 @@
-// Modal overlay — di mobile (≤640) menjadi bottom sheet (PRD FR-11.2)
-import { useEffect, useRef, type ReactNode } from 'react'
+// Modal portal — bottom sheet pada mobile, dialog terpusat pada desktop.
+import { useId, useRef, type ReactNode, type RefObject } from 'react'
+import { createPortal } from 'react-dom'
 import { IconX } from '@/components/icons'
+import { useDialogA11y } from './useDialogA11y'
 
 export function Modal({
-  open, onClose, title, children, footer,
+  open, onClose, title, description, children, footer,
+  role = 'dialog', closeOnEscape = true, closeOnBackdrop = true,
+  showClose = true, initialFocusRef,
 }: {
   open: boolean
   onClose: () => void
   title?: string
-  children: ReactNode
+  description?: string
+  children?: ReactNode
   footer?: ReactNode
+  role?: 'dialog' | 'alertdialog'
+  closeOnEscape?: boolean
+  closeOnBackdrop?: boolean
+  showClose?: boolean
+  initialFocusRef?: RefObject<HTMLElement | null>
 }) {
   const panelRef = useRef<HTMLDivElement>(null)
-  const prevFocusRef = useRef<HTMLElement | null>(null)
-  // onClose hampir selalu arrow function baru tiap render: simpan di ref agar
-  // efek di bawah hanya berjalan saat modal dibuka/ditutup (bukan tiap ketikan,
-  // yang dulu mencuri fokus dari input di dalam modal).
-  const closeRef = useRef(onClose)
-  closeRef.current = onClose
+  const titleId = useId()
+  const descriptionId = useId()
+  useDialogA11y(open, onClose, panelRef, initialFocusRef, closeOnEscape)
 
-  useEffect(() => {
-    if (!open) return
-    // simpan elemen berfokus sebelum modal terbuka → pulihkan saat tertutup (a11y)
-    const active = document.activeElement
-    prevFocusRef.current = active instanceof HTMLElement && active !== document.body ? active : null
-    panelRef.current?.focus()
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') closeRef.current() }
-    window.addEventListener('keydown', onKey)
-    document.body.style.overflow = 'hidden'
-    return () => {
-      window.removeEventListener('keydown', onKey)
-      document.body.style.overflow = ''
-      prevFocusRef.current?.focus()
-    }
-  }, [open])
-
-  if (!open) return null
-  return (
+  if (!open || typeof document === 'undefined') return null
+  return createPortal(
     <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50 sm:p-4"
-      onClick={onClose}
-      role="dialog"
-      aria-modal="true"
-      aria-label={title || 'Dialog'}
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 sm:items-center sm:p-4"
+      onMouseDown={event => {
+        if (closeOnBackdrop && event.target === event.currentTarget) onClose()
+      }}
     >
       <div
         ref={panelRef}
         tabIndex={-1}
-        className="w-full max-w-lg max-h-[88vh] overflow-y-auto bg-surface border border-border rounded-t-lg sm:rounded-lg shadow-sm outline-none"
-        onClick={e => e.stopPropagation()}
+        role={role}
+        aria-modal="true"
+        aria-labelledby={titleId}
+        aria-describedby={description ? descriptionId : undefined}
+        className="max-h-[88vh] w-full max-w-lg overflow-y-auto rounded-t-lg border border-border bg-surface shadow-sm outline-none sm:rounded-lg"
       >
-        <div className="sticky top-0 z-10 flex items-center justify-between gap-2 px-4 py-3 border-b border-border bg-surface">
-          <h2 className="font-semibold text-base min-w-0 truncate">{title}</h2>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Tutup"
-            className="btn-ghost touch-target w-11 h-11 !p-0 shrink-0"
-          >
-            <IconX size={16} />
-          </button>
+        <div className="sticky top-0 z-10 flex items-center justify-between gap-2 border-b border-border bg-surface px-4 py-3">
+          <h2 id={titleId} className="min-w-0 truncate text-base font-semibold">{title || 'Dialog'}</h2>
+          {showClose && (
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Tutup dialog"
+              className="btn-ghost touch-target h-11 w-11 shrink-0 !p-0"
+            >
+              <IconX size={16} />
+            </button>
+          )}
         </div>
-        <div className="px-4 py-4 space-y-3">{children}</div>
+        <div className="space-y-3 px-4 py-4">
+          {description && <p id={descriptionId} className="text-sm text-muted">{description}</p>}
+          {children}
+        </div>
         {footer && (
-          <div className="sticky bottom-0 z-10 flex flex-wrap justify-end gap-2 px-4 py-3 border-t border-border bg-surface">
+          <div className="sticky bottom-0 z-10 flex flex-wrap justify-end gap-2 border-t border-border bg-surface px-4 py-3">
             {footer}
           </div>
         )}
       </div>
-    </div>
+    </div>,
+    document.body,
+  )
+}
+
+/** Alert yang wajib diakui: Escape/backdrop tidak menutupnya secara tak sengaja.
+ * Focus trap, inert background, dan return-focus tetap berasal dari Modal. */
+export function AlertDialog({
+  open, onAcknowledge, title, description, children, footer, initialFocusRef,
+}: {
+  open: boolean
+  onAcknowledge: () => void
+  title: string
+  description?: string
+  children?: ReactNode
+  footer?: ReactNode
+  initialFocusRef?: RefObject<HTMLElement | null>
+}) {
+  return (
+    <Modal
+      open={open}
+      onClose={onAcknowledge}
+      title={title}
+      description={description}
+      role="alertdialog"
+      closeOnEscape={false}
+      closeOnBackdrop={false}
+      showClose={false}
+      initialFocusRef={initialFocusRef}
+      footer={footer}
+    >
+      {children}
+    </Modal>
   )
 }
 
@@ -90,6 +120,7 @@ export function ConfirmDialog({
       open={open}
       onClose={onClose}
       title={title}
+      description={message}
       footer={
         <>
           <button type="button" className="btn-ghost" onClick={onClose} disabled={busy}>Batal</button>
@@ -103,8 +134,6 @@ export function ConfirmDialog({
           </button>
         </>
       }
-    >
-      <p className="text-sm text-muted">{message}</p>
-    </Modal>
+    />
   )
 }

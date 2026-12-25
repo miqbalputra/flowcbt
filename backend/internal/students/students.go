@@ -44,6 +44,9 @@ func (m *Module) Routes(r chi.Router) {
 		r.Post("/guest", m.studentGuest)
 		r.Post("/card-lookup", m.cardLookup)
 		r.Post("/refresh", m.studentRefresh)
+		// Publik agar access expired tidak mencegah revokasi refresh credential.
+		// Handler menegakkan custom-header CSRF, rate limit, dan tipe token.
+		r.Post("/logout", m.studentLogout)
 	})
 
 	// ---- Staf (owner/teacher) ----

@@ -24,7 +24,7 @@ export default function Classes() {
 
   const list = useQuery({
     queryKey: ['classes', showArchived],
-    queryFn: async () => unwrapList(await api(`/classes${qs(showArchived ? { include_archived: 1, status: 'archived' } : {})}`)),
+    queryFn: async () => unwrapList(await api(`/classes${qs(showArchived ? { include_archived: 'true' } : {})}`)),
   })
 
   function refresh() { void qc.invalidateQueries({ queryKey: ['classes'] }) }

@@ -7,13 +7,12 @@ import { api } from '@/lib/api'
 import { downloadFile } from '../files'
 import { toast } from '@/components/toast'
 import { EmptyState, ErrorBox, PageHeader, Panel, SkeletonRows, StatCard } from '../ui'
-import { asDict, asList, attemptStatus, fmtDate, fmtDuration, unwrap } from '../types'
+import { asDict, asList, attemptStatus, fmtDate, fmtDayMonth, fmtDuration, unwrap } from '../types'
 import { IconChart2, IconClock, IconDownload, IconExam, IconStudents, IconTrendUp } from '@/components/icons'
 
 /** label sumbu grafik: 12/01 */
 function shortDate(v: unknown): string {
-  const d = new Date(String(v ?? ''))
-  return isNaN(d.getTime()) ? '—' : d.toLocaleDateString('id-ID', { day: '2-digit', month: '2-digit' })
+  return fmtDayMonth(v)
 }
 
 /** badge attempt dengan border *-line sesuai tone (tanpa mengubah statusBadge bersama) */

@@ -4,14 +4,19 @@
 package exams
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"flowcbt/backend/internal/ctxinfo"
 	"flowcbt/backend/internal/httpx"
@@ -244,11 +249,233 @@ func parseLimitStr(s string, def, max int) int {
 // POST /exams
 // ---------------------------------------------------------------------------
 
+const (
+	examIdempotencyHeader      = "Idempotency-Key"
+	maxExamIdempotencyKeyBytes = 255 // wizard: prefix + key maksimum ±212 byte
+	examCreateBodyMaxBytes     = 5 << 20
+)
+
+type examCreateIdempotencyRecord struct {
+	UserID      string
+	RequestHash []byte
+	Response    json.RawMessage
+	StatusCode  int
+	ExamID      string
+}
+
+// examCreateKey membaca header yang memang sudah dikirim wizard. Header tetap
+// opsional agar klien lama tidak putus; retry yang memakai header mendapat
+// jaminan idempotensi penuh.
+func examCreateKey(r *http.Request) (string, error) {
+	if len(r.Header.Values(examIdempotencyHeader)) > 1 {
+		return "", httpx.NewErr(http.StatusBadRequest, "IDEMPOTENCY_KEY_INVALID", "Idempotency-Key hanya boleh dikirim satu kali")
+	}
+	raw := r.Header.Get(examIdempotencyHeader)
+	key := strings.TrimSpace(raw)
+	if key == "" {
+		if raw != "" {
+			return "", httpx.NewErr(http.StatusBadRequest, "IDEMPOTENCY_KEY_INVALID", "Idempotency-Key tidak boleh kosong")
+		}
+		return "", nil
+	}
+	if len(key) > maxExamIdempotencyKeyBytes || strings.IndexFunc(key, unicode.IsControl) >= 0 {
+		return "", httpx.NewErr(http.StatusBadRequest, "IDEMPOTENCY_KEY_INVALID", "Idempotency-Key harus 1–255 byte tanpa karakter kontrol")
+	}
+	return key, nil
+}
+
+// readExamCreateBody mengembalikan body mentah untuk hashing, bukan JSON yang
+// sudah dinormalisasi. Body dipulihkan agar validasi m.decode tetap memakai jalur
+// dan batas yang sama seperti endpoint lain.
+func readExamCreateBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
+	r.Body = http.MaxBytesReader(w, r.Body, examCreateBodyMaxBytes)
+	body, readErr := io.ReadAll(r.Body)
+	_ = r.Body.Close()
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	if readErr != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(readErr, &maxErr) {
+			return nil, httpx.NewErr(http.StatusRequestEntityTooLarge, "BODY_TOO_LARGE", "Data terlalu besar (maks 5 MB)")
+		}
+		return nil, httpx.NewErr(http.StatusBadRequest, "BAD_REQUEST", "Body JSON tidak valid")
+	}
+	return body, nil
+}
+
+func scopeExamCreateIdempotencyUser(ctx context.Context, tx pgx.Tx, userID string) error {
+	if userID == "" {
+		return httpx.NewErr(http.StatusForbidden, "IDEMPOTENCY_USER_REQUIRED", "User tidak teridentifikasi untuk Idempotency-Key")
+	}
+	// WithTenant telah meng-set app.tenant_id. User scope juga di-set LOCAL agar
+	// policy RLS gagal tertutup bila handler dipanggil tanpa identitas staf.
+	_, err := tx.Exec(ctx, `SELECT set_config('app.user_id', $1, true)`, userID)
+	return err
+}
+
+// advisoryLockNamespace membuat namespace ASCII printable dan tidak ambigu.
+// Setiap komponen di-hex lalu diberi length-prefix; separator bukan NUL dan
+// domain/resource tidak dapat bergeser meski input mengandung separator.
+// tenantID tetap menjadi argumen hash pertama pada pg_advisory_xact_lock.
+func advisoryLockNamespace(domain string, parts ...string) string {
+	var b strings.Builder
+	for _, part := range append([]string{domain}, parts...) {
+		encoded := hex.EncodeToString([]byte(part))
+		b.WriteString(strconv.Itoa(len(encoded)))
+		b.WriteByte(':')
+		b.WriteString(encoded)
+		b.WriteByte('|')
+	}
+	return b.String()
+}
+
+func lockExamCreateIdempotency(ctx context.Context, tx pgx.Tx, tenantID, key string) error {
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))`,
+		tenantID, advisoryLockNamespace("exam-create", key))
+	return err
+}
+
+func loadExamCreateIdempotency(ctx context.Context, tx pgx.Tx, tenantID, userID, key string) (*examCreateIdempotencyRecord, error) {
+	var rec examCreateIdempotencyRecord
+	err := tx.QueryRow(ctx, `
+		SELECT user_id::text, request_hash, response_json, status_code, exam_id::text
+		FROM exam_create_idempotency
+		WHERE tenant_id=$1 AND user_id=$2 AND idempotency_key=$3
+		FOR UPDATE`, tenantID, userID, key).
+		Scan(&rec.UserID, &rec.RequestHash, &rec.Response, &rec.StatusCode, &rec.ExamID)
+	if err == pgx.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &rec, nil
+}
+
+func validateExamCreateReplay(rec *examCreateIdempotencyRecord, userID string, requestHash [sha256.Size]byte) error {
+	if rec == nil {
+		return nil
+	}
+	if rec.UserID != userID {
+		return httpx.NewErr(http.StatusConflict, "IDEMPOTENCY_KEY_REUSE", "Idempotency-Key tidak dapat digunakan untuk user ini")
+	}
+	if !bytes.Equal(rec.RequestHash, requestHash[:]) {
+		return httpx.NewErr(http.StatusConflict, "IDEMPOTENCY_CONFLICT", "Idempotency-Key sudah dipakai untuk payload yang berbeda")
+	}
+	return nil
+}
+
+func invalidExamCreateResponse() error {
+	return httpx.NewErr(http.StatusInternalServerError, "IDEMPOTENCY_RESPONSE_INVALID", "Respons idempotensi tersimpan tidak valid")
+}
+
+// rewriteExamCreateResponseToken memvalidasi identitas respons dan hanya
+// mengubah token pada data. token=nil menghapus token sebelum persist; replay
+// mengisinya kembali dari baris exam yang di-scope tenant+creator.
+func rewriteExamCreateResponseToken(response []byte, examID string, token *string) ([]byte, error) {
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(response, &envelope); err != nil || envelope == nil {
+		return nil, invalidExamCreateResponse()
+	}
+	rawData, ok := envelope["data"]
+	if !ok {
+		return nil, invalidExamCreateResponse()
+	}
+	var data map[string]json.RawMessage
+	if err := json.Unmarshal(rawData, &data); err != nil || data == nil {
+		return nil, invalidExamCreateResponse()
+	}
+	var responseExamID string
+	rawID, ok := data["id"]
+	if !ok || json.Unmarshal(rawID, &responseExamID) != nil || responseExamID != examID {
+		return nil, invalidExamCreateResponse()
+	}
+
+	// Bentuk respons saat ini menaruh token di data.token. Hapus juga token
+	// level atas defensif agar tidak ada salinan rahasia yang tertinggal.
+	delete(envelope, "token")
+	if token == nil {
+		delete(data, "token")
+	} else {
+		encodedToken, err := json.Marshal(*token)
+		if err != nil {
+			return nil, invalidExamCreateResponse()
+		}
+		data["token"] = encodedToken
+	}
+	encodedData, err := json.Marshal(data)
+	if err != nil {
+		return nil, invalidExamCreateResponse()
+	}
+	envelope["data"] = encodedData
+	encoded, err := json.Marshal(envelope)
+	if err != nil {
+		return nil, invalidExamCreateResponse()
+	}
+	return encoded, nil
+}
+
+// replayExamCreateResponse tidak pernah membaca token dari response_json.
+// created_by pada query mencegah record yang rusak/tampered mengarah ke token
+// exam user lain; RLS tenant tetap aktif melalui WithTenant.
+func replayExamCreateResponse(ctx context.Context, tx pgx.Tx, tenantID string, rec *examCreateIdempotencyRecord) ([]byte, error) {
+	if rec == nil {
+		return nil, invalidExamCreateResponse()
+	}
+	var token string
+	err := tx.QueryRow(ctx, `
+		SELECT token FROM exams
+		WHERE id=$1 AND tenant_id=$2 AND created_by=$3`,
+		rec.ExamID, tenantID, rec.UserID).Scan(&token)
+	if err == pgx.ErrNoRows {
+		return nil, httpx.NewErr(http.StatusConflict, "IDEMPOTENCY_CONFLICT", "Ujian untuk Idempotency-Key ini tidak lagi tersedia; jangan membuat exam baru dengan key yang sama")
+	}
+	if err != nil {
+		return nil, err
+	}
+	return rewriteExamCreateResponseToken(rec.Response, rec.ExamID, &token)
+}
+
+func storeExamCreateIdempotency(ctx context.Context, tx pgx.Tx, tenantID, key, userID string,
+	requestHash [sha256.Size]byte, response []byte, statusCode int, examID string) error {
+	if userID == "" {
+		return httpx.NewErr(http.StatusForbidden, "IDEMPOTENCY_USER_REQUIRED", "User tidak teridentifikasi untuk Idempotency-Key")
+	}
+	storedResponse, err := rewriteExamCreateResponseToken(response, examID, nil)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `
+		INSERT INTO exam_create_idempotency(
+			tenant_id, idempotency_key, user_id, request_hash, response_json, status_code, exam_id)
+		VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+		tenantID, key, userID, requestHash[:], storedResponse, statusCode, examID)
+	return examDBError(err)
+}
+
+func writeExamCreateResponse(w http.ResponseWriter, statusCode int, body []byte) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(statusCode)
+	_, _ = w.Write(body)
+	_, _ = w.Write([]byte("\n"))
+}
+
 func (m *Module) createExam(w http.ResponseWriter, r *http.Request) {
 	tenantID, okT := m.tenant(w, r)
 	if !okT {
 		return
 	}
+	idempotencyKey, err := examCreateKey(r)
+	if err != nil {
+		httpx.Error(w, err)
+		return
+	}
+	body, err := readExamCreateBody(w, r)
+	if err != nil {
+		httpx.Error(w, err)
+		return
+	}
+	requestHash := sha256.Sum256(body)
+
 	var req saveExamReq
 	if !m.decode(w, r, &req) {
 		return
@@ -281,8 +508,43 @@ func (m *Module) createExam(w http.ResponseWriter, r *http.Request) {
 	}
 	ac := req.AntiCheat.toAntiCheat()
 
-	var out examDetail
+	var responseBody []byte
+	responseStatus := http.StatusCreated
 	err = m.a.DB.WithTenant(r.Context(), tenantID, func(tx pgx.Tx) error {
+		// Reset pada retry serialisasi/deadlock agar respons transaksi rollback
+		// tidak pernah bocor ke percobaan berikutnya.
+		responseBody = nil
+		responseStatus = http.StatusCreated
+		userID := ctxinfo.UserID(r.Context())
+		if idempotencyKey != "" {
+			if err := scopeExamCreateIdempotencyUser(r.Context(), tx, userID); err != nil {
+				return err
+			}
+			if err := lockExamCreateIdempotency(r.Context(), tx, tenantID, idempotencyKey); err != nil {
+				return err
+			}
+			rec, err := loadExamCreateIdempotency(r.Context(), tx, tenantID, userID, idempotencyKey)
+			if err != nil {
+				return err
+			}
+			if rec != nil {
+				if err := validateExamCreateReplay(rec, userID, requestHash); err != nil {
+					return err
+				}
+				if rec.StatusCode < 100 || rec.StatusCode > 599 || len(rec.Response) == 0 {
+					return invalidExamCreateResponse()
+				}
+				replayed, err := replayExamCreateResponse(r.Context(), tx, tenantID, rec)
+				if err != nil {
+					return err
+				}
+				responseStatus = rec.StatusCode
+				responseBody = replayed
+				return nil
+			}
+		}
+
+		var out examDetail
 		// Salin subject_name & exam_code dari question set (FR-5.1).
 		_, subject, examCode, _, err := loadQuestionSetInfo(r.Context(), tx, req.QuestionSetID)
 		if err != nil {
@@ -313,7 +575,7 @@ func (m *Module) createExam(w http.ResponseWriter, r *http.Request) {
 			openAt, closeAt, req.DurationMinutes, req.TimeStyle, maxAttempts, req.ScorePolicy,
 			showScore, req.ShowExplanation, req.ShuffleQuestions, req.ShuffleOptions,
 			freeNav, req.RequireAllAnswered, req.LoginMode, req.GuestNisRequired,
-			passing, acJSON, ctxinfo.UserID(r.Context())).Scan(&newID)
+			passing, acJSON, userID).Scan(&newID)
 		if err != nil {
 			return examDBError(err)
 		}
@@ -322,19 +584,38 @@ func (m *Module) createExam(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		out.ID = newID
+		// Detail dan respons disusun dalam transaksi yang sama dengan insert.
+		if err := m.fillExamDetailTx(r.Context(), tx, newID, &out); err != nil {
+			return err
+		}
+		encoded, err := json.Marshal(map[string]any{"data": out})
+		if err != nil {
+			return err
+		}
+		responseBody = encoded
+		if idempotencyKey != "" {
+			if err := storeExamCreateIdempotency(r.Context(), tx, tenantID, idempotencyKey,
+				userID, requestHash, responseBody, responseStatus, newID); err != nil {
+				return err
+			}
+		}
 		return nil
 	})
 	if err != nil {
 		httpx.Error(w, err)
 		return
 	}
-	// Respons detail ringkas: baca ulang lewat loader agar konsisten.
-	if err := m.fillExamDetail(r, tenantID, out.ID, &out); err != nil {
-		httpx.Error(w, err)
+	if len(responseBody) == 0 {
+		httpx.Error(w, httpx.NewErr(http.StatusInternalServerError, "IDEMPOTENCY_RESPONSE_INVALID", "Respons create tidak tersedia"))
 		return
 	}
-	httpx.Created(w, map[string]any{"data": out})
+	writeExamCreateResponse(w, responseStatus, responseBody)
 }
+
+const (
+	activeAttemptUniqueIndex = "idx_attempts_active_student_exam"
+	attemptNumberUniqueIndex = "idx_attempts_no"
+)
 
 // examDBError terjemahan constraint DB → error API ramah.
 func examDBError(err error) error {
@@ -342,6 +623,14 @@ func examDBError(err error) error {
 	if errors.As(err, &pgErr) {
 		switch pgErr.Code {
 		case "23505":
+			switch pgErr.ConstraintName {
+			case activeAttemptUniqueIndex:
+				return httpx.NewErr(http.StatusConflict, "ATTEMPT_ACTIVE_CONFLICT", "Attempt nonfinal sudah ada; muat ulang untuk melanjutkan atau selesaikan sinkronisasi")
+			case attemptNumberUniqueIndex:
+				return httpx.NewErr(http.StatusConflict, "ATTEMPT_CONFLICT", "Nomor attempt bentrok; muat ulang sebelum mencoba lagi")
+			case "exam_create_idempotency_pkey":
+				return httpx.NewErr(http.StatusConflict, "IDEMPOTENCY_CONFLICT", "Idempotency-Key baru saja dipakai; ulangi request untuk mengambil respons tersimpan")
+			}
 			if strings.Contains(pgErr.ConstraintName, "code") {
 				return httpx.NewErr(http.StatusConflict, "EXAM_CODE_TAKEN",
 					"Kode ujian sudah dipakai (satu paket soal = satu ujian)")
@@ -356,55 +645,63 @@ func examDBError(err error) error {
 	return err
 }
 
-// fillExamDetail baca ulang ujian lengkap (dipakai create & update).
+// fillExamDetail baca ulang ujian lengkap untuk endpoint baca/update.
+// Create memakai fillExamDetailTx agar respons masuk transaksi idempotensi.
 func (m *Module) fillExamDetail(r *http.Request, tenantID, examID string, dst *examDetail) error {
 	return m.a.DB.WithTenant(r.Context(), tenantID, func(tx pgx.Tx) error {
-		e, err := loadExam(r.Context(), tx, examID)
-		if err != nil {
-			return err
-		}
-		dst.examListItem = examListItem{
-			ID: e.ID, QuestionSetID: e.QuestionSetID, Name: e.Name,
-			SubjectName: e.SubjectName, ExamCode: e.ExamCode, Token: e.Token,
-			Status: e.Status, Paused: e.Paused, OpenAt: e.OpenAt, CloseAt: e.CloseAt,
-			DurationMinutes: e.DurationMinutes, MaxAttempts: e.MaxAttempts,
-			ShowScoreImmediately: e.ShowScoreImmediately, ScoreReleased: e.ScoreReleased,
-			CreatedAt: e.CreatedAt,
-		}
-		dst.TokenActive = e.TokenActive
-		dst.TimeStyle = e.TimeStyle
-		dst.ScorePolicy = e.ScorePolicy
-		dst.ShowExplanation = e.ShowExplanation
-		dst.ShuffleQuestions = e.ShuffleQuestions
-		dst.ShuffleOptions = e.ShuffleOptions
-		dst.FreeNavigation = e.FreeNavigation
-		dst.RequireAllAnswered = e.RequireAllAnswered
-		dst.LoginMode = e.LoginMode
-		dst.GuestNisRequired = e.GuestNisRequired
-		dst.PassingScore = nil
-		if e.PassingScore > 0 {
-			v := e.PassingScore
-			dst.PassingScore = &v
-		}
-		dst.AntiCheat = e.antiCheat()
-		dst.QuestionSetVersionID = e.QuestionSetVersionID
-		dst.UpdatedAt = e.UpdatedAt
-		dst.Assignments, err = loadAssignments(r.Context(), tx, e.ID)
-		if err != nil {
-			return err
-		}
-		title, subject, examCode, curVer, err := loadQuestionSetInfo(r.Context(), tx, e.QuestionSetID)
-		if err != nil {
-			return err
-		}
-		var qsStatus string
-		if err := tx.QueryRow(r.Context(), `SELECT status FROM question_sets WHERE id=$1`, e.QuestionSetID).Scan(&qsStatus); err != nil {
-			return err
-		}
-		dst.QuestionSet = questionSetInfo{ID: e.QuestionSetID, Title: title,
-			SubjectName: subject, ExamCode: examCode, CurrentVersion: curVer, Status: qsStatus}
-		return m.fillCounts(r.Context(), tx, e.ID, &dst.Counts)
+		return m.fillExamDetailTx(r.Context(), tx, examID, dst)
 	})
+}
+
+// fillExamDetailTx adalah varian yang memakai transaksi pemanggil. Create
+// memakainya agar exam, audit, respons, dan record idempotensi commit/rollback
+// bersama-sama; endpoint baca lain tetap memakai wrapper di atas.
+func (m *Module) fillExamDetailTx(ctx context.Context, tx pgx.Tx, examID string, dst *examDetail) error {
+	e, err := loadExam(ctx, tx, examID)
+	if err != nil {
+		return err
+	}
+	dst.examListItem = examListItem{
+		ID: e.ID, QuestionSetID: e.QuestionSetID, Name: e.Name,
+		SubjectName: e.SubjectName, ExamCode: e.ExamCode, Token: e.Token,
+		Status: e.Status, Paused: e.Paused, OpenAt: e.OpenAt, CloseAt: e.CloseAt,
+		DurationMinutes: e.DurationMinutes, MaxAttempts: e.MaxAttempts,
+		ShowScoreImmediately: e.ShowScoreImmediately, ScoreReleased: e.ScoreReleased,
+		CreatedAt: e.CreatedAt,
+	}
+	dst.TokenActive = e.TokenActive
+	dst.TimeStyle = e.TimeStyle
+	dst.ScorePolicy = e.ScorePolicy
+	dst.ShowExplanation = e.ShowExplanation
+	dst.ShuffleQuestions = e.ShuffleQuestions
+	dst.ShuffleOptions = e.ShuffleOptions
+	dst.FreeNavigation = e.FreeNavigation
+	dst.RequireAllAnswered = e.RequireAllAnswered
+	dst.LoginMode = e.LoginMode
+	dst.GuestNisRequired = e.GuestNisRequired
+	dst.PassingScore = nil
+	if e.PassingScore > 0 {
+		v := e.PassingScore
+		dst.PassingScore = &v
+	}
+	dst.AntiCheat = e.antiCheat()
+	dst.QuestionSetVersionID = e.QuestionSetVersionID
+	dst.UpdatedAt = e.UpdatedAt
+	dst.Assignments, err = loadAssignments(ctx, tx, e.ID)
+	if err != nil {
+		return err
+	}
+	title, subject, examCode, curVer, err := loadQuestionSetInfo(ctx, tx, e.QuestionSetID)
+	if err != nil {
+		return err
+	}
+	var qsStatus string
+	if err := tx.QueryRow(ctx, `SELECT status FROM question_sets WHERE id=$1`, e.QuestionSetID).Scan(&qsStatus); err != nil {
+		return err
+	}
+	dst.QuestionSet = questionSetInfo{ID: e.QuestionSetID, Title: title,
+		SubjectName: subject, ExamCode: examCode, CurrentVersion: curVer, Status: qsStatus}
+	return m.fillCounts(ctx, tx, e.ID, &dst.Counts)
 }
 
 // (helper placeholder antiCheatTimeStyle/scorePolicy sudah dihapus —

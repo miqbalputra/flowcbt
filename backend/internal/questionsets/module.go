@@ -26,6 +26,7 @@ func (m *Module) Routes(r chi.Router) {
 			r.Post("/", m.createSet)
 			r.Get("/import/template", m.importTemplate)
 			r.Post("/import", m.importSets)
+			r.Post("/import/docx", m.importDocx)
 			r.Route("/{setID}", func(r chi.Router) {
 				r.Get("/", m.getSet)
 				r.Put("/", m.updateSet)

@@ -1,8 +1,7 @@
-// /s/guest kini redirect ke /s/login — tab default (kiri) sudah Kartu
-// Ujian, jadi deep-link dari footer kartu PDF lama & WhatsApp tetap
-// sampai ke form kartu tanpa parameter tambahan.
+// Deep-link lama tetap berfungsi, tetapi selalu menuju form tamu anonim baru;
+// tidak ada lookup kartu atau prefill identitas akun.
 import { Navigate } from 'react-router-dom'
 
 export default function Guest() {
-  return <Navigate to="/s/login" replace />
+  return <Navigate to="/s/login?jalur=tamu" replace />
 }

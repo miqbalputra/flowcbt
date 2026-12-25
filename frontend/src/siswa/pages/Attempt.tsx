@@ -10,20 +10,26 @@
 // - Anti-cheat listeners (visibility/blur/fullscreen) — FR-5.8A.
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
-import { getAttempt, putAnswer, saveAttempt, getQueuedQuestionIds } from '../db'
-import { enqueue, registerAttempt, unregisterAttempt, uuid, setAttemptStart, kick, enqueueSubmit } from '../lib/sync'
+import { getAttempt, getAnswers, putAnswer, saveAttempt, getQueuedQuestionIds } from '../db'
+import {
+  enqueue, registerAttempt, unregisterAttempt, uuid, setAttemptStart, kick,
+  subscribeSync,
+} from '../lib/sync'
+import { recoverSubmit } from '../lib/submit-recovery'
 import { reportViolation, getServerAttempt, toEpochMs, normalizeQuestions, type ServerAttemptView } from '../lib/student-api'
 import { fmtClock, getProfile } from '../lib/util'
-import { QuestionView, StimulusCard, type AnswerValue } from '../components/QuestionView'
+import {
+  QuestionView, StimulusCard, StudentRichContent, type AnswerValue,
+} from '../components/QuestionView'
+import { preloadStudentMedia } from '../lib/student-media'
 import { ConnStatus } from '../components/ConnStatus'
-import { Modal } from '@/components/modal'
+import { AlertDialog, Modal } from '@/components/modal'
 import { ThemeToggle } from '@/components/ThemeToggle'
 import {
   IconAlertCircle, IconCheck, IconClock, IconExpand, IconFlag, IconGrid,
   IconLeft, IconRight, IconShrink, LogoMark,
 } from '@/components/icons'
 import { toast } from '@/components/toast'
-import { renderRich } from '@/lib/sanitize'
 import type { AttemptRecord, FetchedQuestion, StudentProfile } from '../types'
 
 type Rules = {
@@ -61,7 +67,10 @@ export default function Attempt() {
   const [sheet, setSheet] = useState(false)
   const [confirmOpen, setConfirmOpen] = useState(false)
   const [violate, setViolate] = useState<{ n: number; left: number } | null>(null)
+  const violationAckRef = useRef<HTMLButtonElement>(null)
   const [locked, setLocked] = useState(false)
+  const [finishing, setFinishing] = useState(false)
+  const [finishError, setFinishError] = useState('')
   const [isFs, setIsFs] = useState(false)
   const [fsStep, setFsStep] = useState<number>(() => {
     try {
@@ -72,70 +81,167 @@ export default function Attempt() {
     }
   })
 
+  // Refs hold the latest durable overlay for async writers and server merge.
+  const recRef = useRef<AttemptRecord | null>(null)
+  const answersRef = useRef<Record<string, AnswerValue>>({})
+  const flaggedRef = useRef<Record<string, boolean>>({})
+  const dirtyRef = useRef<Record<string, boolean>>({})
+  const writeChainRef = useRef<Promise<void>>(Promise.resolve())
+  const failedWritesRef = useRef<Set<string>>(new Set())
+  const finishingRef = useRef(false)
+  const pendingFinishRef = useRef(false)
+  const finishRef = useRef<(auto?: boolean) => Promise<void>>(async () => {})
+  recRef.current = rec
+  answersRef.current = answers
+  flaggedRef.current = flagged
+  dirtyRef.current = dirty
+
   useEffect(() => {
     let alive = true
     void (async () => {
-      let r0 = await getAttempt(id)
-      if (!alive) return
+      try {
+        let r0 = await getAttempt(id)
+        if (!alive) return
 
-      // FR-7.8 — pemulihan lintas perangkat/tab: bila paket tidak ada di
-      // perangkat (cache dibersihkan / ganti browser), ambil dari server.
-      if (!r0) {
-        try {
-          const v = await getServerAttempt(id)
-          const meta = (v.attempt ?? {}) as Record<string, unknown>
-          if (meta.id && meta.status && meta.status !== 'in_progress') {
-            toast('Ujian ini sudah dikirim. Menampilkan hasil…', 'info')
-            nav(`/s/attempt/${id}/done`, { replace: true })
-            return
+        // FR-7.8 — pemulihan lintas perangkat/tab bila paket lokal tidak ada.
+        if (!r0) {
+          try {
+            const v = await getServerAttempt(id)
+            const meta = (v.attempt ?? {}) as Record<string, unknown>
+            const questions = normalizeQuestions((v.package?.questions ?? []) as FetchedQuestion[])
+            if (meta.id && typeof meta.status === 'string' &&
+              ['submitted', 'graded', 'expired', 'disqualified'].includes(meta.status)) {
+              // Final status from another tab/device is durable before Done.
+              const finalRec: AttemptRecord = {
+                attempt_id: id,
+                exam_name: String(meta.exam_name ?? 'Ujian'),
+                exam_code: typeof meta.exam_code === 'string' ? meta.exam_code : undefined,
+                subject_name: typeof meta.subject_name === 'string' ? meta.subject_name : undefined,
+                questions,
+                deadline_at: toEpochMs(meta.deadline_at) || 0,
+                server_offset: v.server_offset_ms || 0,
+                started_at: toEpochMs(meta.started_at) || Date.now(),
+                status: meta.status as AttemptRecord['status'],
+                profile: getProfile(),
+                flags: v.flags ?? {},
+                answers: v.answers ?? {},
+                submit_phase: 'reconciled',
+                submit_result: { attempt_id: id, status: meta.status, reconciled: true },
+                submit_version: 1,
+                submit_updated_at: Date.now(),
+                submit_reconciled_at: Date.now(),
+              }
+              await saveAttempt(finalRec)
+              toast('Ujian ini sudah dikirim. Menampilkan status pengiriman…', 'info')
+              nav(`/s/attempt/${id}/done`, { replace: true })
+              return
+            }
+            if (meta.id && questions.length) {
+              r0 = {
+                attempt_id: id,
+                exam_name: String(meta.exam_name ?? 'Ujian'),
+                exam_code: typeof meta.exam_code === 'string' ? meta.exam_code : undefined,
+                subject_name: typeof meta.subject_name === 'string' ? meta.subject_name : undefined,
+                questions,
+                deadline_at: toEpochMs(meta.deadline_at) || 0,
+                server_offset: v.server_offset_ms || 0,
+                started_at: toEpochMs(meta.started_at) || Date.now(),
+                status: 'in_progress',
+                profile: getProfile(),
+                flags: v.flags ?? {},
+                answers: v.answers ?? {},
+              }
+            }
+          } catch {
+            /* offline / bukan pemilik → pesan pemulihan di bawah */
           }
-          const pkg = (v as { package?: { questions?: FetchedQuestion[] } }).package
-          const questions = pkg?.questions ?? []
-          if (meta.id && questions.length) {
-            r0 = {
-              attempt_id: id,
-              exam_name: String(meta.exam_name ?? 'Ujian'),
-              exam_code: typeof meta.exam_code === 'string' ? meta.exam_code : undefined,
-              subject_name: typeof meta.subject_name === 'string' ? meta.subject_name : undefined,
-              questions,
-              deadline_at: toEpochMs(meta.deadline_at) || 0,
-              server_offset: v.server_offset_ms || 0,
-              started_at: toEpochMs(meta.started_at) || Date.now(),
-              status: 'in_progress',
-              profile: getProfile(),
-              flags: (v.flags ?? {}) as Record<string, boolean>,
-              answers: (v.answers ?? {}) as Record<string, unknown>,
-            } as AttemptRecord
-            await saveAttempt(r0)
-          }
-        } catch {
-          /* offline / bukan pemilik → jatuh ke pesan di bawah */
         }
-      }
-      if (!alive) return
-      if (!r0) {
-        toast('Ujian tidak ditemukan di perangkat ini dan gagal dimuat dari server.', 'error')
+        if (!alive) return
+        if (!r0) {
+          toast('Ujian tidak ditemukan di perangkat ini dan gagal dimuat dari server.', 'error')
+          nav('/s/exams', { replace: true })
+          return
+        }
+
+        const normalized: AttemptRecord = {
+          ...r0,
+          questions: normalizeQuestions(r0.questions),
+          deadline_at: toEpochMs(r0.deadline_at) || 0,
+          started_at: toEpochMs(r0.started_at) || Date.now(),
+          server_offset: Number(r0.server_offset) || 0,
+        }
+        if (['submitted', 'graded', 'expired', 'disqualified'].includes(normalized.status)) {
+          nav(`/s/attempt/${id}/done`, { replace: true })
+          return
+        }
+
+        // Hidrasi overlay lokal SEBELUM runner ditampilkan atau merge server
+        // berjalan. answer_present membedakan jawaban null yang sengaja
+        // dikosongkan dari baris flag-only.
+        const localRows = await getAnswers(id)
+        const hydratedAnswers = { ...(normalized.answers ?? {}) } as Record<string, AnswerValue>
+        const hydratedFlags: Record<string, boolean> = { ...(normalized.flags ?? {}) }
+        const hydratedDirty: Record<string, boolean> = {}
+        for (const row of localRows) {
+          const present = row.answer_present ?? (row.answer !== null && row.answer !== undefined)
+          if (present) hydratedAnswers[row.question_id] = row.answer as AnswerValue
+          hydratedFlags[row.question_id] = Boolean(row.flag)
+          if (row.dirty) hydratedDirty[row.question_id] = true
+        }
+        const queued = await getQueuedQuestionIds(id)
+        queued.forEach(qid => { hydratedDirty[qid] = true })
+        const hydrated: AttemptRecord = {
+          ...normalized,
+          answers: hydratedAnswers,
+          flags: hydratedFlags,
+        }
+
+        // Simpan paket + overlay dan baris server yang belum ada di store
+        // lokal secara durabel sebelum setRec/status siap.
+        const localIds = new Set(localRows.map(row => row.question_id))
+        const missingQids = new Set([...Object.keys(hydratedAnswers), ...Object.keys(hydratedFlags)])
+        await Promise.all([...missingQids].filter(qid => !localIds.has(qid)).map(qid => {
+          const present = Object.prototype.hasOwnProperty.call(hydratedAnswers, qid)
+          return putAnswer({
+            attempt_id: id,
+            question_id: qid,
+            answer: present ? hydratedAnswers[qid] : null,
+            answer_present: present,
+            flag: Boolean(hydratedFlags[qid]),
+            seq: 0,
+            dirty: Boolean(hydratedDirty[qid]),
+            updated_at: Date.now(),
+          })
+        }))
+        await saveAttempt(hydrated)
+        if (!alive) return
+        // Warm the account-partitioned Blob cache while online; RichContent
+        // still handles cache misses and aborts independently on unmount.
+        void preloadStudentMedia(hydrated.questions)
+        answersRef.current = hydratedAnswers
+        flaggedRef.current = hydratedFlags
+        dirtyRef.current = hydratedDirty
+        setAnswers(hydratedAnswers)
+        setFlagged(hydratedFlags)
+        setDirty(hydratedDirty)
+        setRec(hydrated)
+        if (hydrated.status === 'pending_sync') {
+          pendingFinishRef.current = true
+          setLocked(true)
+          setFinishError('Pengiriman sebelumnya belum terkonfirmasi. Retry tetap aktif dan memakai ID submit tersimpan.')
+        }
+        setAttemptStart(hydrated.started_at || Date.now())
+        registerAttempt(id)
+        void mergeFromServer(hydrated)
+      } catch (e) {
+        if (!alive) return
+        toast(`Gagal menyiapkan ujian: ${e instanceof Error ? e.message : 'penyimpanan lokal bermasalah'}`, 'error')
         nav('/s/exams', { replace: true })
-        return
       }
-      // Normalisasi data lama: deadline/started bisa string RFC3339; soal
-      // matching perlu q.left/q.right (backend mengirim options mentah).
-      const r: AttemptRecord = {
-        ...r0,
-        questions: normalizeQuestions(r0.questions),
-        deadline_at: toEpochMs(r0.deadline_at) || 0,
-        started_at: toEpochMs(r0.started_at) || Date.now(),
-        server_offset: Number(r0.server_offset) || 0,
-      }
-      if (r.deadline_at !== r0.deadline_at || r.started_at !== r0.started_at) void saveAttempt(r)
-      setRec(r)
-      setAttemptStart(r.started_at || Date.now())
-      registerAttempt(id)
-      void mergeFromServer(r)
     })()
     return () => {
       alive = false
-      unregisterAttempt()
+      unregisterAttempt(id)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id])
@@ -162,83 +268,231 @@ export default function Attempt() {
   const remainingMs = deadlineEff ? deadlineEff - now : 0
   const expired = (deadlineEff > 0 && remainingMs <= 0) || rec?.status === 'expired'
 
+  // Serialize local writers so seq/order and answer+flag overlays cannot race.
+  // Network flush is debounced/coalesced independently in sync.ts.
+  const queueWrite = useCallback(<T,>(operation: () => Promise<T>): Promise<T> => {
+    const result = writeChainRef.current.then(operation, operation)
+    writeChainRef.current = result.then(() => undefined, () => undefined)
+    return result
+  }, [])
+
   const saveAnswer = useCallback(
-    async (qid: string, val: AnswerValue) => {
-      if (locked || expired) return
-      setAnswers(p => ({ ...p, [qid]: val }))
-      setDirty(p => ({ ...p, [qid]: true }))
-      await enqueue({
-        client_event_id: uuid(),
-        attempt_id: id,
-        type: 'answer',
-        question_id: qid,
-        payload: { question_id: qid, answer: val },
-        client_ts: Date.now(),
-        seq: 0,
+    (qid: string, val: AnswerValue): Promise<boolean> => {
+      if (locked || expired) return Promise.resolve(false)
+      return queueWrite(async () => {
+        if (locked || expired) return false
+        const previous = answersRef.current[qid]
+        const nextAnswers = { ...answersRef.current, [qid]: val }
+        answersRef.current = nextAnswers
+        setAnswers(nextAnswers)
+        const nextDirty = { ...dirtyRef.current, [qid]: true }
+        dirtyRef.current = nextDirty
+        setDirty(nextDirty)
+        try {
+          // enqueue() persistAnswerEvent() menulis AnswerRecord + queue dalam
+          // SATU transaksi dan di-await sebelum status tersimpan ditampilkan.
+          await enqueue({
+            client_event_id: uuid(),
+            attempt_id: id,
+            type: 'answer',
+            question_id: qid,
+            payload: { question_id: qid, answer: val, flag: Boolean(flaggedRef.current[qid]) },
+            client_ts: Date.now(),
+            seq: 0,
+          })
+          failedWritesRef.current.delete(qid)
+          return true
+        } catch (e) {
+          failedWritesRef.current.add(qid)
+          if (answersRef.current[qid] === val) {
+            const rolledBack = { ...answersRef.current }
+            if (previous === undefined) delete rolledBack[qid]
+            else rolledBack[qid] = previous
+            answersRef.current = rolledBack
+            setAnswers(rolledBack)
+          }
+          toast(`Jawaban belum tersimpan: ${e instanceof Error ? e.message : 'periksa penyimpanan perangkat'}`, 'error')
+          return false
+        }
       })
-      void putAnswer({ attempt_id: id, question_id: qid, answer: val, flag: false, seq: 0, dirty: true, updated_at: Date.now() })
     },
-    [id, locked, expired],
+    [id, locked, expired, queueWrite],
   )
 
   const toggleFlag = useCallback(
-    async (qid: string | undefined) => {
-      if (!qid || locked) return
-      const nv = !flagged[qid]
-      setFlagged(p => ({ ...p, [qid]: nv }))
-      await enqueue({
-        client_event_id: uuid(),
-        attempt_id: id,
-        type: 'flag',
-        question_id: qid,
-        payload: { question_id: qid, flag: nv },
-        client_ts: Date.now(),
-        seq: 0,
+    (qid: string | undefined): Promise<boolean> => {
+      if (!qid || locked) return Promise.resolve(false)
+      return queueWrite(async () => {
+        if (locked) return false
+        const previous = Boolean(flaggedRef.current[qid])
+        const nextValue = !previous
+        const nextFlags = { ...flaggedRef.current, [qid]: nextValue }
+        flaggedRef.current = nextFlags
+        setFlagged(nextFlags)
+        const nextDirty = { ...dirtyRef.current, [qid]: true }
+        dirtyRef.current = nextDirty
+        setDirty(nextDirty)
+        try {
+          await enqueue({
+            client_event_id: uuid(),
+            attempt_id: id,
+            type: 'flag',
+            question_id: qid,
+            payload: { question_id: qid, flag: nextValue },
+            client_ts: Date.now(),
+            seq: 0,
+          })
+          failedWritesRef.current.delete(qid)
+          return true
+        } catch (e) {
+          failedWritesRef.current.add(qid)
+          const rolledBack = { ...flaggedRef.current, [qid]: previous }
+          flaggedRef.current = rolledBack
+          setFlagged(rolledBack)
+          toast(`Tanda ragu belum tersimpan: ${e instanceof Error ? e.message : 'periksa penyimpanan perangkat'}`, 'error')
+          return false
+        }
       })
-      void putAnswer({ attempt_id: id, question_id: qid, answer: answers[qid] ?? null, flag: nv, seq: 0, dirty: true, updated_at: Date.now() })
     },
-    [id, flagged, answers, locked],
+    [id, locked, queueWrite],
   )
 
   async function mergeFromServer(r: AttemptRecord) {
-    if (!navigator.onLine) return
-    try {
-      const v = await getServerAttempt(id)
-      if (!v) return
-      const rr = v as ServerAttemptView
-      const dl = rr.attempt?.deadline_at ?? 0
-      const offset = rr.server_offset_ms || 0
-      if ((dl && (!r.deadline_at || Math.abs(dl - r.deadline_at) > 60_000)) || (offset && offset !== r.server_offset)) {
-        const next: AttemptRecord = { ...r, deadline_at: dl || r.deadline_at, server_offset: offset || r.server_offset }
-        await saveAttempt(next)
-        setRec(next)
-      }
-      const queuedQids = await getQueuedQuestionIds(id)
-      const srvAns = (rr.answers ?? {}) as Record<string, unknown>
-      setAnswers(prev => {
-        const out = { ...prev }
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return
+    let rr: ServerAttemptView
+    try { rr = await getServerAttempt(id) } catch { return /* offline — data lokal tetap dipakai */ }
+    // Bagian overlay dimasukkan ke chain yang sama dengan penulis lokal. Dengan
+    // demikian response server yang lambat tidak menimpa edit yang baru masuk.
+    await queueWrite(async () => {
+      try {
+        const current = recRef.current ?? r
+        const queuedQids = await getQueuedQuestionIds(id)
+        const nextAnswers = { ...answersRef.current }
+        const nextFlags = { ...flaggedRef.current }
+        const srvAns = rr.answers ?? {}
+        const srvFlags = rr.flags ?? {}
+        const writes: Promise<void>[] = []
         for (const qid of Object.keys(srvAns)) {
-          const curDirty = dirtyRef.current[qid] || queuedQids.has(qid)
-          if (!curDirty) out[qid] = srvAns[qid] as AnswerValue
+          if (dirtyRef.current[qid] || queuedQids.has(qid)) continue
+          nextAnswers[qid] = srvAns[qid] as AnswerValue
+          writes.push(putAnswer({
+            attempt_id: id, question_id: qid, answer: srvAns[qid], answer_present: true,
+            flag: Boolean(srvFlags[qid] ?? nextFlags[qid]), seq: 0, dirty: false, updated_at: Date.now(),
+          }))
         }
-        return out
-      })
-      setFlagged(prev => {
-        const out = { ...prev }
-        for (const [qid, v] of Object.entries(rr.flags ?? {})) {
-          if (queuedQids.has(qid)) continue
-          out[qid] = Boolean(v)
+        for (const question of current.questions) {
+          const qid = question.id
+          if (dirtyRef.current[qid] || queuedQids.has(qid)) continue
+          const nextFlag = Boolean(srvFlags[qid])
+          if (nextFlags[qid] !== nextFlag || !Object.prototype.hasOwnProperty.call(srvAns, qid)) {
+            nextFlags[qid] = nextFlag
+            if (!Object.prototype.hasOwnProperty.call(srvAns, qid)) {
+              const present = Object.prototype.hasOwnProperty.call(nextAnswers, qid)
+              writes.push(putAnswer({
+                attempt_id: id, question_id: qid, answer: present ? nextAnswers[qid] : null,
+                answer_present: present, flag: nextFlag, seq: 0, dirty: false, updated_at: Date.now(),
+              }))
+            }
+          }
         }
-        return out
-      })
-      if (rr.rules) setRules(rr.rules as Rules)
-      if (['submitted', 'graded', 'expired'].includes(rr.attempt?.status ?? '')) {
-        setLocked(true)
+        const dl = rr.attempt?.deadline_at ?? 0
+        const offset = rr.server_offset_ms || 0
+        const nextRec: AttemptRecord = {
+          ...current,
+          deadline_at: dl || current.deadline_at,
+          server_offset: offset || current.server_offset,
+          answers: nextAnswers,
+          flags: nextFlags,
+        }
+        await Promise.all(writes)
+        await saveAttempt(nextRec)
+        answersRef.current = nextAnswers
+        flaggedRef.current = nextFlags
+        recRef.current = nextRec
+        setAnswers(nextAnswers)
+        setFlagged(nextFlags)
+        setRec(nextRec)
+        if (rr.rules) setRules(rr.rules as Rules)
+        if (['submitted', 'graded', 'expired', 'disqualified', 'pending_sync'].includes(rr.attempt?.status ?? '')) {
+          setLocked(true)
+        }
+      } catch {
+        // Kegagalan merge tidak boleh menghapus overlay lokal yang sudah durabel.
       }
-    } catch {
-      /* offline — lanjut data lokal (AC-1) */
+    })
+    const serverStatus = rr.attempt?.status ?? ''
+    if (['submitted', 'graded', 'expired', 'disqualified'].includes(serverStatus)) {
+      const outcome = await recoverSubmit(id)
+      if (outcome.record) {
+        recRef.current = outcome.record
+        setRec(outcome.record)
+      }
+      if (outcome.final) {
+        pendingFinishRef.current = false
+        nav(`/s/attempt/${id}/done`, { replace: true })
+      }
     }
   }
+
+  // Rehidrasi perubahan durabel dari tab lain. Interval hanya membaca
+  // IndexedDB; request server terjadi pada focus/online/retry dengan single-flight.
+  useEffect(() => {
+    let alive = true
+    let reading = false
+    const readLocal = async () => {
+      if (!alive || reading) return
+      reading = true
+      try {
+        const latest = await getAttempt(id)
+        if (!alive || !latest) return
+        if (['submitted', 'graded', 'expired', 'disqualified'].includes(latest.status)) {
+          recRef.current = latest
+          setRec(latest)
+          setLocked(true)
+          pendingFinishRef.current = true
+          if (typeof navigator === 'undefined' || navigator.onLine) {
+            const outcome = await recoverSubmit(id)
+            if (outcome.record) {
+              recRef.current = outcome.record
+              setRec(outcome.record)
+            }
+            if (alive && outcome.final) {
+              pendingFinishRef.current = false
+              nav(`/s/attempt/${id}/done`, { replace: true })
+            }
+          } else if (alive) {
+            pendingFinishRef.current = false
+            nav(`/s/attempt/${id}/done`, { replace: true })
+          }
+        } else if (latest.status === 'pending_sync' && recRef.current?.status !== 'pending_sync') {
+          recRef.current = latest
+          setRec(latest)
+          pendingFinishRef.current = true
+          setLocked(true)
+          setFinishError('Pengiriman dari tab lain ditemukan. Retry memakai ID submit tersimpan.')
+        }
+      } catch { /* retain the last durable overlay */ } finally {
+        reading = false
+      }
+    }
+    const onFocus = () => {
+      void readLocal()
+      const current = recRef.current
+      if (current && (typeof navigator === 'undefined' || navigator.onLine)) void mergeFromServer(current)
+    }
+    const timer = setInterval(() => void readLocal(), 2000)
+    window.addEventListener('focus', onFocus)
+    window.addEventListener('online', onFocus)
+    document.addEventListener('visibilitychange', onFocus)
+    return () => {
+      alive = false
+      clearInterval(timer)
+      window.removeEventListener('focus', onFocus)
+      window.removeEventListener('online', onFocus)
+      document.removeEventListener('visibilitychange', onFocus)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [id])
 
   // AUTO-SUBMIT saat waktu habis (FR-6.5)
   useEffect(() => {
@@ -266,18 +520,53 @@ export default function Attempt() {
   }, [])
 
   async function finish(auto = false) {
-    if (!rec) return
-    if (rec && rec.status === 'in_progress') {
-      await enqueueSubmit(id)
-      await saveAttempt({ ...rec, status: 'submitted' })
+    if (!rec || finishingRef.current) return
+    const recoveringExisting = rec.status === 'pending_sync' || Boolean(rec.submit_event_id)
+    finishingRef.current = true
+    setFinishing(true)
+    setFinishError('')
+    pendingFinishRef.current = true
+    setLocked(true)
+    try {
+      // Jangan membuat event final sementara write lokal masih berjalan.
+      await writeChainRef.current
+      if (failedWritesRef.current.size) {
+        throw new Error('Ada jawaban yang belum tersimpan di perangkat. Periksa penyimpanan lalu coba lagi.')
+      }
+      const outcome = await recoverSubmit(id)
+      if (outcome.record) {
+        recRef.current = outcome.record
+        setRec(outcome.record)
+      }
+      if (!outcome.final || !outcome.reconciled) throw new Error(outcome.message)
+      pendingFinishRef.current = false
+      setFinishError('')
+      // Only a fully accepted, fully reconciled new submit returns through
+      // Review. Terminal/partial and existing recovery go to Done with an
+      // explicit non-success outcome and durable audit.
+      const destination = recoveringExisting || outcome.outcome !== 'accepted'
+        ? `/s/attempt/${id}/done` : `/s/attempt/${id}/review`
+      nav(destination, { replace: auto })
+    } catch (e) {
+      const message = e instanceof Error ? e.message : 'Sinkronisasi belum selesai. Coba lagi.'
+      setFinishError(message)
+      toast(message, 'warn')
+    } finally {
+      finishingRef.current = false
+      setFinishing(false)
     }
-    kick()
-    nav(`/s/attempt/${id}/review`, { replace: auto })
   }
+  finishRef.current = finish
+
+  // Retry engine dapat menyelesaikan pending finish tanpa menampilkan sukses
+  // prematur. Dead-letter sengaja tidak memicu navigasi otomatis.
+  useEffect(() => subscribeSync(s => {
+    if (pendingFinishRef.current && !s.syncing && s.pending === 0 && s.deadLetters === 0 && s.online) {
+      void finishRef.current(true)
+    }
+  }), [id])
 
   /* ============================ ANTI-CHEAT (FR-5.8A) ============================ */
-  const dirtyRef = useRef<Record<string, boolean>>({})
-  dirtyRef.current = dirty
   const awayRef = useRef<{ startedAt: number; type: 'tab_hidden' | 'blur' | 'fullscreen_exit' } | null>(null)
   const lastViolationAt = useRef(0)
   const violationN = useRef(0)
@@ -297,12 +586,20 @@ export default function Attempt() {
       if (Date.now() - lastViolationAt.current < 1500) return
       lastViolationAt.current = Date.now()
       const evId = uuid()
-      const res = await reportViolation(id, {
-        type: away.type,
-        started_at: new Date(away.startedAt).toISOString(),
-        duration_ms: dur,
-        client_event_id: evId,
-      })
+      let res: Awaited<ReturnType<typeof reportViolation>>
+      try {
+        res = await reportViolation(id, {
+          type: away.type,
+          started_at: new Date(away.startedAt).toISOString(),
+          duration_ms: dur,
+          client_event_id: evId,
+        })
+      } catch (e) {
+        if ((e as { status?: number })?.status === 401) return
+        // Simpan juga kegagalan non-transient agar penolakan terlihat sebagai
+        // dead-letter, bukan menghilang dari jejak anti-cheat.
+        res = undefined
+      }
       if (res === undefined) {
         await enqueue({ client_event_id: evId, attempt_id: id, type: 'violation',
           payload: { violation_type: away.type, started_at: new Date(away.startedAt).toISOString(), duration_ms: dur },
@@ -344,6 +641,9 @@ export default function Attempt() {
     function onKey(e: KeyboardEvent) {
       const t = e.target as HTMLElement | null
       const typing = !!t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)
+      // Dialog modal mengambil alih keyboard. Tidak ada navigasi/jawaban/flag
+      // shortcut yang boleh bocor dari panel, tombol, atau input di belakangnya.
+      if (confirmOpen || violate) return
       if (sheet) {
         if (e.key === 'Escape') setSheet(false)
         return
@@ -374,13 +674,14 @@ export default function Attempt() {
       if (q.type === 'mcq') {
         void saveAnswer(q.id, opt.id)
       } else {
-        const arr: string[] = Array.isArray(answers[q.id]) ? (answers[q.id] as string[]) : []
+        const currentValue = answersRef.current[q.id]
+        const arr: string[] = Array.isArray(currentValue) ? (currentValue as string[]) : []
         void saveAnswer(q.id, arr.includes(opt.id) ? arr.filter(x => x !== opt.id) : [...arr, opt.id])
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [sheet, locked, qs.length, q, id, answers, saveAnswer, toggleFlag])
+  }, [sheet, confirmOpen, violate, locked, qs.length, q, id, answers, saveAnswer, toggleFlag])
 
   const fsVal = FS_STEPS[Math.min(Math.max(0, fsStep), FS_STEPS.length - 1)]
   useEffect(() => {
@@ -554,6 +855,14 @@ export default function Attempt() {
           Waktu pengerjaan habis — jawaban dikirim otomatis.
         </div>
       )}
+      {finishError && (
+        <div className="shrink-0 border-b border-warn-line bg-warn-soft px-3 py-2 text-center text-xs font-medium text-warn" role="alert">
+          {finishError}{' '}
+          <button type="button" className="ml-2 underline font-bold" onClick={() => void finish(false)} disabled={finishing}>
+            Coba sinkronkan lagi
+          </button>
+        </div>
+      )}
 
       {/* ===================== BADAN: SOAL + DAFTAR SOAL ===================== */}
       <main className="exam-main">
@@ -583,9 +892,9 @@ export default function Attempt() {
                 {q ? (
                   <>
                     <StimulusCard text={stimContent(q)} title={stimTitle(q)} />
-                    <div
+                    <StudentRichContent
+                      text={String(q.body ?? '')}
                       className="question-body rich-text break-words [&_img]:my-2 [&_img]:max-w-full [&_img]:rounded [&_table]:my-2 [&_table]:w-full [&_table]:border-collapse [&_td]:border [&_td]:border-border [&_td]:p-1.5 [&_th]:border [&_th]:border-border [&_th]:bg-canvas [&_th]:p-1.5"
-                      dangerouslySetInnerHTML={{ __html: renderRich(String(q.body ?? '')) }}
                     />
                     <div className="mt-5">
                       <div className="section-label mb-2">Pilih jawaban</div>
@@ -685,7 +994,7 @@ export default function Attempt() {
               </div>
 
               <div className="border-t border-border p-3">
-                <button type="button" className="btn btn-dark btn-block" onClick={() => setConfirmOpen(true)} disabled={locked}>
+                <button type="button" className="btn btn-dark btn-block" onClick={() => setConfirmOpen(true)} disabled={locked || finishing}>
                   <IconCheck size={16} />
                   Selesai Ujian
                 </button>
@@ -736,7 +1045,7 @@ export default function Attempt() {
           </div>
 
           {isLast ? (
-            <button type="button" className="btn btn-primary h-12 shrink-0 px-3" onClick={() => setConfirmOpen(true)} disabled={locked}>
+            <button type="button" className="btn btn-primary h-12 shrink-0 px-3" onClick={() => setConfirmOpen(true)} disabled={locked || finishing}>
               <IconCheck size={16} />
               <span className="hidden sm:inline">Selesaikan Ujian</span>
               <span className="sm:hidden">Selesai</span>
@@ -779,7 +1088,7 @@ export default function Attempt() {
           <LegendBar tone="clear" label="Kosong" count={Math.max(0, total - answeredCount)} />
           <LegendBar tone="active" label="Sedang dibuka" />
         </div>
-        <button type="button" className="btn btn-dark btn-block" disabled={locked} onClick={() => { setSheet(false); setConfirmOpen(true) }}>
+        <button type="button" className="btn btn-dark btn-block" disabled={locked || finishing} onClick={() => { setSheet(false); setConfirmOpen(true) }}>
           <IconCheck size={16} /> Selesai &amp; kirim jawaban
         </button>
         <button type="button" className="btn-ghost btn-block" onClick={() => setSheet(false)}>Kembali ke soal</button>
@@ -818,9 +1127,10 @@ export default function Attempt() {
           <button
             type="button"
             className="btn btn-dark btn-block btn-lg"
+            disabled={finishing}
             onClick={() => { setConfirmOpen(false); void finish() }}
           >
-            <IconCheck size={16} /> Ya, kirim jawaban
+            <IconCheck size={16} /> {finishing ? 'Menyinkronkan jawaban…' : 'Ya, kirim jawaban'}
           </button>
           <button type="button" className="btn-ghost btn-block" onClick={() => setConfirmOpen(false)}>
             Kembali mengerjakan
@@ -829,25 +1139,33 @@ export default function Attempt() {
       </Modal>
 
       {/* peringatan pelanggaran (AC-8+ FR-5.8) */}
-      {violate && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
-          <div className="w-full max-w-sm rounded-lg border border-border bg-surface p-4 text-center shadow-sm" role="alertdialog" aria-modal="true" aria-label="Peringatan pelanggaran tata tertib">
-            <span aria-hidden className="mx-auto mb-2 flex h-11 w-11 items-center justify-center rounded-lg border border-danger-line bg-danger-soft text-danger">
-              <IconAlertCircle size={22} />
-            </span>
-            <h2 className="text-base font-bold">Pelanggaran ke-{violate.n}</h2>
-            <p className="mt-1 text-sm text-muted">
-              Kamu keluar dari halaman ujian lebih dari {rules.tolerance_seconds ?? 3} detik.
-              {violate.left > 0
-                ? ` Sisa kesempatan sebelum ujian dilaporkan: ${violate.left}.`
-                : ' Kamu sudah dilaporkan ke pengawas.'}
-            </p>
-            <button type="button" className="btn btn-primary btn-block mt-4" onClick={() => setViolate(null)}>
-              Saya mengerti — lanjutkan
-            </button>
-          </div>
+      <AlertDialog
+        open={Boolean(violate)}
+        onAcknowledge={() => setViolate(null)}
+        title={violate ? `Pelanggaran ke-${violate.n}` : 'Peringatan pelanggaran'}
+        description={violate
+          ? `Kamu keluar dari halaman ujian lebih dari ${rules.tolerance_seconds ?? 3} detik.${violate.left > 0
+            ? ` Sisa kesempatan sebelum ujian dilaporkan: ${violate.left}.`
+            : ' Kamu sudah dilaporkan ke pengawas.'}`
+          : ''}
+        initialFocusRef={violationAckRef}
+        footer={(
+          <button
+            ref={violationAckRef}
+            type="button"
+            className="btn btn-primary btn-block min-h-11"
+            onClick={() => setViolate(null)}
+          >
+            Saya mengerti — lanjutkan
+          </button>
+        )}
+      >
+        <div className="flex justify-center" aria-hidden>
+          <span className="flex h-11 w-11 items-center justify-center rounded-lg border border-danger-line bg-danger-soft text-danger">
+            <IconAlertCircle size={22} />
+          </span>
         </div>
-      )}
+      </AlertDialog>
     </div>
   )
 }

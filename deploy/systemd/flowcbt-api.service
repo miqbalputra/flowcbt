@@ -1,19 +1,45 @@
 [Unit]
-Description=FlowCBT API (Go)
+Description=FlowCBT API (Go, loopback only)
 After=network-online.target docker.service
 Wants=network-online.target
 
 [Service]
 Type=simple
+User=flowcbt
+Group=flowcbt
 EnvironmentFile=/opt/flowcbt/flowcbt.env
-ExecStart=/opt/flowcbt/bin/flowcbt-api
+Environment=HTTP_ADDR=127.0.0.1:8080
+Environment=UPLOAD_DIR=/opt/flowcbt/data/uploads
 WorkingDirectory=/opt/flowcbt
-Restart=always
-RestartSec=3
-User=root
-# hardening ringan
+ExecStart=/opt/flowcbt/bin/flowcbt-api
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=120
+# Runtime default: SHUTDOWN_TIMEOUT=45s adalah budget overall; drain upload
+# SHUTDOWN_UPLOAD_DRAIN_TIMEOUT=30s termasuk di dalam budget tersebut (bukan
+# tambahan). TimeoutStopSec=60s menyisakan margin 15s untuk penutupan pool/proses.
+TimeoutStopSec=60s
+UMask=0077
+LimitNOFILE=4096
+MemoryMax=512M
+CPUQuota=100%
+TasksMax=128
 NoNewPrivileges=true
-LimitNOFILE=16384
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+AmbientCapabilities=
+LockPersonality=true
+ReadWritePaths=/opt/flowcbt/data
 
 [Install]
 WantedBy=multi-user.target

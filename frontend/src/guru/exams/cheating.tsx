@@ -5,7 +5,8 @@
 import { useEffect, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useParams } from 'react-router-dom'
-import { api, getAccessToken } from '@/lib/api'
+import { api } from '@/lib/api'
+import { authenticatedBlob, ObjectUrlRegistry } from '@/lib/authenticatedBlob'
 import { send } from '../rpc'
 import { toast } from '@/components/toast'
 import { Modal } from '@/components/modal'
@@ -21,7 +22,6 @@ import {
   TableToolbar,
 } from '../ui'
 import { asDict, asList, errMessage, fmtDateTime, unwrap } from '../types'
-import { apiUrl } from '../files'
 import { IconEdit, IconEye, IconInfo, IconShield, IconStudents, IconWarn } from '@/components/icons'
 
 const DECISIONS = [
@@ -95,38 +95,32 @@ function cheatingBadge(r: Record<string, any>, total: number): { label: string; 
   return { label: 'Perlu Keputusan', cls: '!border-warn-line bg-warn-soft text-warn' }
 }
 
-/** thumbnail snapshot butuh Authorization → ambil blob & pakai object URL */
+/** Thumbnail snapshot memakai core blob dan registry object URL yang sama. */
 function SnapshotThumb({ path, alt }: { path: string; alt: string }) {
   const [url, setUrl] = useState('')
   const [failed, setFailed] = useState(false)
 
   useEffect(() => {
     let alive = true
-    let objectUrl = ''
+    const objectUrls = new ObjectUrlRegistry()
     setUrl('')
     setFailed(false)
-    const token = getAccessToken()
-    if (!path || !token) {
+    if (!path) {
       setFailed(true)
-      return
+      return () => { objectUrls.clear() }
     }
-    const endpoint = path.startsWith('/api/v1') ? apiUrl(path.slice('/api/v1'.length)) : apiUrl(path)
-    fetch(endpoint, { headers: { Authorization: `Bearer ${token}` } })
-      .then(res => {
-        if (!res.ok) throw new Error(String(res.status))
-        return res.blob()
-      })
+    void authenticatedBlob(path, 'staff', { headers: { Accept: 'image/*' } })
       .then(blob => {
         if (!alive) return
-        objectUrl = URL.createObjectURL(blob)
-        setUrl(objectUrl)
+        if (!blob.type.startsWith('image/')) throw new Error('Snapshot bukan gambar.')
+        setUrl(objectUrls.open(blob))
       })
       .catch(() => {
         if (alive) setFailed(true)
       })
     return () => {
       alive = false
-      if (objectUrl) URL.revokeObjectURL(objectUrl)
+      objectUrls.clear()
     }
   }, [path])
 
@@ -176,7 +170,11 @@ export default function ExamCheating() {
   async function submitDecision() {
     if (!deciding) return
     const chosen = DECISIONS.find(d => d.value === decision)
-    if (!chosen?.reasonRequired || !reason.trim()) {
+    if (!chosen) {
+      toast('Pilih keputusan yang valid', 'error')
+      return
+    }
+    if (chosen.reasonRequired && !reason.trim()) {
       toast('Alasan wajib diisi untuk membatalkan penalti / mendiskualifikasi', 'error')
       return
     }

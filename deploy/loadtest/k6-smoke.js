@@ -4,12 +4,10 @@
 //   # atau eksplisit: k6 run -e BASE=http://127.0.0.1:8080 deploy/loadtest/k6-smoke.js
 //   # BASE tanpa /api/v1 otomatis dilengkapi.
 //
-// Pemodelan beban sekolah nyata:
-//  - guru/monitor: satu login (setup) → token dibagi VU → loop GET ujian,
-//    dashboard live, riwayat (pemantauan = pola dominan lalu lintas).
-//  - siswa: sampel kecil /student/auth/card-lookup (endpoint publik dengan
-//    rate-limit ketat — sengaja VU rendah agar RL tidak mendominasi hasil).
-// Threshold: p95 < 1.5s, error rate < 1% (baseline alat uji 2 vCPU).
+// Guru/monitor memakai satu login setup; siswa menguji kontrak card-lookup
+// yang sekarang sengaja dinonaktifkan (410) dengan kemungkinan 429 rate-limit.
+// Hanya status yang didaftarkan sebagai expected yang dikecualikan dari
+// http_req_failed. Threshold checks dan HTTP failure bersifat strict.
 
 import http from 'k6/http';
 import { check, sleep } from 'k6';
@@ -39,56 +37,74 @@ export const options = {
     },
   },
   thresholds: {
+    checks: ['rate==1'],
+    http_req_failed: ['rate==0'],
     'http_req_duration{scenario:guru_monitor}': ['p(95)<1500'],
     'http_req_duration{scenario:siswa_masuk}': ['p(95)<1500'],
-    'http_req_failed{scenario:guru_monitor}': ['rate<0.01'],
   },
 };
 
 // Login sekali saja: access token berlaku 15 menit; login sendiri di-rate-limit
-// per-IP dan per-akun, jadi menghujani /auth/login bukan model beban nyata
-// (di sekolah tiap guru punya akun sendiri & login jarang).
+// per-IP dan per-akun, jadi menghujani /auth/login bukan model beban nyata.
 export function setup() {
   const res = http.post(`${BASE}/auth/login`, JSON.stringify({
     email: TEACHER,
     password: TEACHER_PASS,
-  }), { headers: { 'Content-Type': 'application/json' } });
-  if (res.status !== 200) {
-    console.error(`setup login status=${res.status} body=${res.body}`);
-  }
+  }), {
+    headers: { 'Content-Type': 'application/json' },
+    responseCallback: http.expectedStatuses(200),
+  });
   check(res, { 'setup login 200': (r) => r.status === 200 });
   const tok = res.json('access_token');
-  if (!tok) {
-    throw new Error('setup: login guru gagal — periksa TEACHER_EMAIL/TEACHER_PASS');
+  if (res.status !== 200 || !tok) {
+    throw new Error(`setup: login guru gagal status=${res.status}; periksa TEACHER_EMAIL/TEACHER_PASS`);
   }
-  return { token: tok };
+  const exams = http.get(`${BASE}/exams?limit=20`, teacherParams(tok));
+  check(exams, { 'setup daftar ujian 200': (r) => r.status === 200 });
+  const items = exams.json('data') || [];
+  const exam = __ENV.EXAM_ID ? items.find((item) => item.id === __ENV.EXAM_ID) : items[0];
+  if (exams.status !== 200 || !exam) throw new Error('setup: tidak ada ujian seed untuk load test');
+  return {
+    token: tok,
+    examCode: __ENV.EXAM_CODE || exam.exam_code,
+    examToken: __ENV.EXAM_TOKEN || exam.token,
+  };
+}
+
+function teacherParams(token) {
+  return {
+    headers: { Authorization: `Bearer ${token}` },
+    responseCallback: http.expectedStatuses(200),
+  };
 }
 
 export function guru(data) {
-  const auth = { headers: { Authorization: `Bearer ${data.token}` } };
-
-  const exams = http.get(`${BASE}/exams`, auth);
+  const exams = http.get(`${BASE}/exams`, teacherParams(data.token));
   check(exams, { 'daftar ujian 200': (r) => r.status === 200 });
 
-  const live = http.get(`${BASE}/reports/live`, auth);
+  const live = http.get(`${BASE}/reports/live`, teacherParams(data.token));
   check(live, { 'dashboard live 200': (r) => r.status === 200 });
 
-  const history = http.get(`${BASE}/reports/history`, auth);
+  const history = http.get(`${BASE}/reports/history`, teacherParams(data.token));
   check(history, { 'riwayat 200': (r) => r.status === 200 });
   sleep(1);
 }
 
-// card-lookup: 401 wajar bila ujian demo sudah tutup / kartu bukan milik
-// ujian aktif; 429 wajar di akhir burst (RL 30/menit/IP). Metrik gagal
-// dihitung hanya untuk 5xx.
-export function siswa() {
-  // 401/429 = perilaku yang diharapkan → jangan ditandai gagal k6.
-  http.setResponseCallback(http.expectedStatuses(200, 401, 429, 400));
+// Request valid ke endpoint compat yang dinonaktifkan: 410 adalah kontrak,
+// 429 adalah rate-limit yang memang diharapkan pada burst. 400/401/404/5xx
+// tidak dimasukkan sebagai expected dan akan menggagalkan threshold.
+export function siswa(data) {
   const res = http.post(`${BASE}/student/auth/card-lookup`, JSON.stringify({
-    exam_code: __ENV.EXAM_CODE || 'DEMO01',
-    token: __ENV.EXAM_TOKEN || 'L4EJXB',
+    exam_code: data.examCode,
+    token: data.examToken,
     card_number: __ENV.CARD_NUMBER || 'TS26-NWY0-G',
-  }), { headers: { 'Content-Type': 'application/json' } });
-  check(res, { 'kartu masuk 200/401/429': (r) => [200, 401, 429, 400].includes(r.status) });
+  }), {
+    headers: { 'Content-Type': 'application/json' },
+    responseCallback: http.expectedStatuses(410, 429),
+  });
+  check(res, {
+    'card-lookup hanya 410/429 expected': (r) => [410, 429].includes(r.status),
+    'card-lookup 410 memakai kode kontrak': (r) => r.status !== 410 || r.json('code') === 'CARD_LOOKUP_DISABLED',
+  });
   sleep(2);
 }

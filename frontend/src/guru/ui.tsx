@@ -13,7 +13,8 @@ import {
   IconSort,
   IconWarn,
 } from '@/components/icons'
-import { statusBadge } from './types'
+import { statusBadge, userFacingErrorMessage } from './types'
+import { technicalDetail } from '@/lib/messageCatalog'
 
 /* ------------------------------- header ------------------------------- */
 
@@ -178,7 +179,7 @@ export function EmptyState({ icon, title, children }: { icon?: ReactNode; title:
 }
 
 export function ErrorBox({ error, onRetry }: { error: unknown; onRetry?: () => void }) {
-  const e = error as { message?: string }
+  const detail = technicalDetail(error)
   return (
     <div
       className="flex items-start gap-3 rounded-lg border p-3 text-sm"
@@ -188,11 +189,17 @@ export function ErrorBox({ error, onRetry }: { error: unknown; onRetry?: () => v
       <span className="mt-0.5 shrink-0 text-danger" aria-hidden><IconWarn size={18} /></span>
       <div className="min-w-0">
         <div className="mb-0.5 font-semibold text-danger">Gagal memuat data</div>
-        <div className="mb-2 text-muted">{e?.message || 'Backend mungkin sedang tidak tersedia. Coba muat ulang halaman.'}</div>
+        <div className="mb-2 text-muted">{userFacingErrorMessage(error, 'Server sedang tidak tersedia. Coba muat ulang halaman.')}</div>
         {onRetry && (
           <button type="button" className="btn-ghost btn-sm" onClick={onRetry}>
             <IconRefresh size={14} /> Coba lagi
           </button>
+        )}
+        {detail && (
+          <details className="mt-2 text-xs text-muted">
+            <summary className="cursor-pointer select-none">Detail teknis</summary>
+            <p className="mono mt-1 break-words">{detail}</p>
+          </details>
         )}
       </div>
     </div>
@@ -379,6 +386,30 @@ export function TableToolbar({ count, label = 'item', children }: { count?: numb
         </span>
       )}
       {children && <div className="ml-auto flex flex-wrap items-center gap-2">{children}</div>}
+    </div>
+  )
+}
+
+/** Footer pagination cursor; halaman baru ditambahkan, bukan menggantikan data. */
+export function LoadMore({
+  count,
+  label,
+  busy,
+  onClick,
+}: {
+  count: number
+  label: string
+  busy: boolean
+  onClick: () => void
+}) {
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <span className="text-xs text-muted" role="status">
+        Menampilkan <span className="mono font-semibold text-text">{count}</span> {label} yang dimuat
+      </span>
+      <button type="button" className="btn-ghost" onClick={onClick} disabled={busy}>
+        {busy ? 'Memuat…' : 'Muat lebih banyak'}
+      </button>
     </div>
   )
 }

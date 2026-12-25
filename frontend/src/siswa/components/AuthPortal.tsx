@@ -1,10 +1,7 @@
-// Kerangka halaman masuk Area Siswa — mengikuti pola halaman guru:
-// panel gelap bercerita (dot texture + glow, mock kartu ujian, statistik
-// sesi, strip fitur) + formulir terbuka tanpa card (kanan).
-// Dipakai /s/login (tab Akun & tab Kartu ujian). /s/guest redirect ke sana.
-// Tanpa emoji.
+// Kerangka halaman masuk Area Siswa — panel penjelasan akun versus tamu anonim
+// serta formulir terbuka. Tidak ada mock/autofill kartu atau klaim matching akun.
 import type { ReactNode } from 'react'
-import { LogoMark, IconClock, IconExam, IconInfo, IconShield } from '@/components/icons'
+import { LogoMark, IconClock, IconExam, IconInfo, IconShield, IconStudents } from '@/components/icons'
 import { ThemeToggle } from '@/components/ThemeToggle'
 
 const FEATURES = [
@@ -16,13 +13,10 @@ const FEATURES = [
   'Hasil cepat',
 ]
 
-/** mock kartu peserta — meniru kartu ujian TKA yang dipegang peserta */
-const CARD = {
+const PREVIEW = {
   exam: 'Tryout Numerasi #1',
   code: 'DEMO01',
   token: 'L4EJXB',
-  no: 'TS26-7K4Q-9',
-  name: 'Bunga Lestari · XI IPA 1',
 }
 
 export function AuthPortal({
@@ -63,16 +57,16 @@ export function AuthPortal({
                 <div className="mt-3 grid max-w-[46ch] gap-2 text-[13px] leading-relaxed">
                   <p className="flex items-start gap-2 text-ink-muted">
                     <span className="mono mt-px flex h-5 w-5 shrink-0 items-center justify-center rounded border border-ink-line bg-white/5 text-[10px] font-bold text-ink-fg" aria-hidden>1</span>
-                    <span><span className="font-semibold text-ink-fg">Akun sekolah</span> — username, NIS, atau kode siswa + kata sandi.</span>
+                    <span><span className="font-semibold text-ink-fg">Akun sekolah</span> — username, NIS, atau kode siswa + kata sandi; identitas dan riwayat terverifikasi.</span>
                   </p>
                   <p className="flex items-start gap-2 text-ink-muted">
                     <span className="mono mt-px flex h-5 w-5 shrink-0 items-center justify-center rounded border border-ink-line bg-white/5 text-[10px] font-bold text-ink-fg" aria-hidden>2</span>
-                    <span><span className="font-semibold text-ink-fg">Kartu ujian</span> — kode ujian + token + nomor peserta (masuk sebagai tamu).</span>
+                    <span><span className="font-semibold text-ink-fg">Tamu anonim</span> — kode ujian + token + nama tampilan; identitas baru tanpa penautan NIS/kartu.</span>
                   </p>
                 </div>
               </div>
 
-              {/* mock kartu ujian */}
+              {/* penjelasan visual dua jalur, tanpa identitas kartu/autofill */}
               <div className="mt-8 animate-rise rise-1" aria-hidden>
                 <div className="rounded-2xl border border-ink-line bg-ink-2 p-3.5">
                   <div className="flex items-center justify-between gap-3">
@@ -80,17 +74,16 @@ export function AuthPortal({
                       <span className="flex h-6 w-6 items-center justify-center rounded-md bg-ink-fg/10">
                         <IconExam size={13} />
                       </span>
-                      <span className="text-[13px] font-semibold">{CARD.exam}</span>
+                      <span className="text-[13px] font-semibold">{PREVIEW.exam}</span>
                     </div>
                     <span className="rounded border border-ink-line px-1.5 py-px text-[10px] font-semibold uppercase tracking-wider text-ink-muted">
-                      jalur kartu ujian
+                      pilih jalur masuk
                     </span>
                   </div>
-                  <div className="mt-3 grid grid-cols-3 gap-2">
+                  <div className="mt-3 grid grid-cols-2 gap-2">
                     {[
-                      ['Kode', CARD.code],
-                      ['Token', CARD.token],
-                      ['Nomor peserta', CARD.no],
+                      ['Kode ujian', PREVIEW.code],
+                      ['Token', PREVIEW.token],
                     ].map(([l, v]) => (
                       <div key={l} className="rounded-lg border border-ink-line bg-ink px-2.5 py-1.5">
                         <div className="text-[9.5px] font-semibold uppercase tracking-wide text-ink-muted">{l}</div>
@@ -100,7 +93,19 @@ export function AuthPortal({
                   </div>
                   <div className="mt-2.5 flex items-center gap-1.5 text-[11px] text-ink-muted">
                     <IconShield size={12} />
-                    {CARD.name}
+                    Kode dan token mengakses ujian — bukan kredensial akun siswa.
+                  </div>
+                </div>
+                <div className="mt-2 grid grid-cols-2 gap-2">
+                  <div className="rounded-lg border border-ink-line bg-ink-2/60 p-3">
+                    <IconStudents size={15} className="text-ink-muted" />
+                    <div className="mt-1.5 text-[12px] font-semibold">Akun sekolah</div>
+                    <div className="mt-1 text-[11px] leading-relaxed text-ink-muted">Identitas terverifikasi dan riwayat tertaut.</div>
+                  </div>
+                  <div className="rounded-lg border border-ink-line bg-ink-2/60 p-3">
+                    <IconExam size={15} className="text-ink-muted" />
+                    <div className="mt-1.5 text-[12px] font-semibold">Tamu anonim</div>
+                    <div className="mt-1 text-[11px] leading-relaxed text-ink-muted">Identitas baru, tanpa matching akun.</div>
                   </div>
                 </div>
               </div>

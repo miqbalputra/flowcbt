@@ -173,7 +173,7 @@ export default function Dashboard() {
             <div className="mt-3 flex items-start gap-2 rounded border border-primary-line bg-primary-soft p-2.5 text-[11.5px] leading-relaxed text-text">
               <IconStudents size={14} className="mt-0.5 shrink-0 text-primary" />
               <span>
-                Tidak punya akun? Gunakan <b className="font-semibold">Masuk tamu</b> dengan kode ujian + token.
+                Tidak punya akun? Pilih <b className="font-semibold">Tamu anonim</b> dengan kode ujian + token dan nama tampilan. Sesi tamu selalu identitas baru, tanpa penautan NIS/kartu atau riwayat akun.
               </span>
             </div>
           </Panel>

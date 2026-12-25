@@ -1,7 +1,6 @@
-// Login peserta dengan dua JALUR berdampingan (tab) — PRD FR-1.3.
-// Default: KARTU UJIAN (kiri) — cara masuk utama peserta; identitas otomatis.
-// Tab kanan: AKUN SEKOLAH (username / NIS / kode siswa + kata sandi).
-// /s/guest redirect ke sini; pilihan akun tersinkron via ?jalur=akun.
+// Login peserta dengan pilihan yang eksplisit: akun sekolah terverifikasi atau
+// tamu anonim yang selalu membuat identitas baru. Deep-link lama tetap dibaca,
+// tetapi tidak lagi menjalankan lookup/autofill kartu.
 import { useState, type FormEvent } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { studentLogin } from '../lib/student-api'
@@ -9,29 +8,29 @@ import { errMessage, saveLocalProfile } from '../lib/util'
 import { AuthPortal } from '../components/AuthPortal'
 import { GuestForm } from '../components/GuestForm'
 import { TextField } from '../components/SiswaLayout'
-import { IconCredit, IconKey, IconStudents, IconAlertCircle } from '@/components/icons'
+import { IconAlertCircle, IconExam, IconKey, IconStudents } from '@/components/icons'
 
-type Jalur = 'akun' | 'kartu'
+type Jalur = 'akun' | 'tamu'
 
 export default function Login() {
   const [params, setParams] = useSearchParams()
-  const start: Jalur = params.get('jalur') === 'akun' ? 'akun' : 'kartu'
+  const requested = params.get('jalur')
+  // ?jalur=kartu dari materi lama diarahkan ke form tamu anonim; tidak ada
+  // request lookup nomor peserta dan tidak ada nomor peserta yang diminta.
+  const start: Jalur = requested === 'akun' ? 'akun' : 'tamu'
   const [jalur, setJalur] = useState<Jalur>(start)
   const pick = (j: Jalur) => {
     setJalur(j)
-    setParams(j === 'akun' ? { jalur: 'akun' } : {}, { replace: true })
+    setParams({ jalur: j }, { replace: true })
   }
 
   return (
     <AuthPortal
       title="Masuk ke ruang ujian"
-      subtitle={
-        jalur === 'akun'
-          ? 'Gunakan akun sekolah Anda — username, NIS, atau kode siswa beserta kata sandi.'
-          : 'Gunakan kartu ujian Anda — kode ujian, token, dan nomor peserta; identitas terisi otomatis.'
-      }
+      subtitle={jalur === 'akun'
+        ? 'Gunakan akun sekolah dengan username, NIS, atau kode siswa + kata sandi. Identitas dan riwayat terhubung ke akun Anda.'
+        : 'Gunakan kode ujian + token untuk membuat sesi tamu anonim. Tidak ada penautan NIS/kartu atau pengisian identitas akun otomatis.'}
     >
-      {/* ---- dua opsi berdampingan: KARTU (default) di kiri ---- */}
       <div
         role="tablist"
         aria-label="Pilih cara masuk"
@@ -40,38 +39,39 @@ export default function Login() {
         <button
           type="button"
           role="tab"
-          id="tab-kartu"
-          aria-selected={jalur === 'kartu'}
-          aria-controls="panel-masuk"
-          onClick={() => pick('kartu')}
-          className={`flex h-9 items-center justify-center gap-1.5 rounded-md border text-[13px] font-semibold transition-colors ${
-            jalur === 'kartu'
-              ? 'border-primary-line bg-surface text-text shadow-xs'
-              : 'border-transparent text-muted hover:text-text'
-          }`}
-        >
-          <IconCredit size={15} />
-          Kartu ujian
-        </button>
-        <button
-          type="button"
-          role="tab"
           id="tab-akun"
           aria-selected={jalur === 'akun'}
           aria-controls="panel-masuk"
           onClick={() => pick('akun')}
-          className={`flex h-9 items-center justify-center gap-1.5 rounded-md border text-[13px] font-semibold transition-colors ${
-            jalur === 'akun'
-              ? 'border-primary-line bg-surface text-text shadow-xs'
-              : 'border-transparent text-muted hover:text-text'
+          className={`flex min-h-11 items-center justify-center gap-1.5 rounded-md border px-2 text-[13px] font-semibold transition-colors ${
+            jalur === 'akun' ? 'border-primary-line bg-surface text-text shadow-xs' : 'border-transparent text-muted hover:text-text'
           }`}
         >
           <IconStudents size={15} />
           Akun sekolah
         </button>
+        <button
+          type="button"
+          role="tab"
+          id="tab-tamu"
+          aria-selected={jalur === 'tamu'}
+          aria-controls="panel-masuk"
+          onClick={() => pick('tamu')}
+          className={`flex min-h-11 items-center justify-center gap-1.5 rounded-md border px-2 text-[13px] font-semibold transition-colors ${
+            jalur === 'tamu' ? 'border-primary-line bg-surface text-text shadow-xs' : 'border-transparent text-muted hover:text-text'
+          }`}
+        >
+          <IconExam size={15} />
+          Tamu anonim
+        </button>
       </div>
 
-      <div id="panel-masuk" role="tabpanel" aria-labelledby={jalur === 'akun' ? 'tab-akun' : 'tab-kartu'}>
+      <div className="mb-4 rounded-md border border-border bg-canvas px-3 py-2 text-[12px] leading-relaxed text-muted" role="note">
+        {jalur === 'akun'
+          ? 'Pilih ini jika Anda sudah memiliki kredensial dari sekolah. NIS hanya dipakai sebagai username pada jalur akun, bukan pada jalur tamu.'
+          : 'Pilih ini hanya untuk partisipasi sekali pakai. Identitas tamu selalu baru dan tidak dapat diklaim sebagai akun sekolah.'}
+      </div>
+      <div id="panel-masuk" role="tabpanel" aria-labelledby={jalur === 'akun' ? 'tab-akun' : 'tab-tamu'}>
         {jalur === 'akun' ? <AkunForm /> : <GuestForm />}
       </div>
     </AuthPortal>
@@ -96,7 +96,12 @@ function AkunForm() {
         setBusy(false)
         return
       }
-      saveLocalProfile({ name: r.student?.name || id.trim(), sid: r.student?.nis || r.student?.username, isGuest: false })
+      saveLocalProfile({
+        id: r.student?.id,
+        name: r.student?.name || id.trim(),
+        sid: r.student?.nis || r.student?.username,
+        isGuest: false,
+      })
       nav('/s/exams', { replace: true })
     } catch (er) {
       setErr(errMessage(er))
@@ -114,7 +119,7 @@ function AkunForm() {
         onChange={e => setId(e.target.value)}
         autoComplete="username"
         placeholder="mis. siswa2001 / NIS: 2001"
-        hint="Diberikan sekolah — bukan nomor peserta kartu ujian."
+        hint="Kredensial akun sekolah — berbeda dari sesi tamu anonim."
         required
       />
       <TextField
@@ -135,10 +140,10 @@ function AkunForm() {
         </p>
       )}
       <button type="submit" className="btn btn-primary btn-block btn-lg" disabled={busy}>
-        {busy ? 'Memproses…' : 'Masuk ke ruang ujian'}
+        {busy ? 'Memproses…' : 'Masuk dengan akun sekolah'}
       </button>
       <p className="text-center text-[11px] leading-relaxed text-muted">
-        Lupa kata sandi? Hubungi guru atau pengawas untuk direset.
+        Lupa kata sandi? Hubungi guru atau pengawas untuk direset. Tidak memiliki akun? Pilih tab Tamu anonim.
       </p>
     </form>
   )

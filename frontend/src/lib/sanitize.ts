@@ -56,7 +56,7 @@ export function decodeEntities(s: string): string {
 
 /** Teks lama masih memakai HTML sederhana? (hanya untuk kompatibilitas data lama) */
 export function looksLikeHtml(s: string): boolean {
-  return /<\/?(?:p|br|div|ul|ol|li|b|i|u|em|strong|sub|sup|code|table|thead|tbody|tr|td|th|img|h[1-6])\b[^>]*>/i.test(String(s ?? ''))
+  return /<\/?(?:p|br|div|ul|ol|li|b|strong|i|em|u|s|strike|del|sub|sup|code|table|thead|tbody|tfoot|tr|td|th|caption|img|h[1-6])\b[^>]*>/i.test(String(s ?? ''))
 }
 
 /**
@@ -264,16 +264,19 @@ export function renderText(raw: string): string {
  * MODE KAYA (format) — B / I / U / daftar / pangkat, seperti Google Form
  * ------------------------------------------------------------------ */
 
-/** Tag yang boleh muncul dari editor format + pemetaan ke tag kanonik. */
+/** Tag yang boleh muncul dari editor/import + pemetaan ke tag kanonik. */
 const RICH_TAGS: Record<string, string> = {
   b: 'b', strong: 'b',
   i: 'i', em: 'i',
   u: 'u',
   s: 's', strike: 's', del: 's',
-  sup: 'sup', sub: 'sub',
+  sup: 'sup', sub: 'sub', code: 'code',
   br: 'br', p: 'p', div: 'p', ul: 'ul', ol: 'ol', li: 'li',
+  table: 'table', thead: 'thead', tbody: 'tbody', tfoot: 'tfoot',
+  tr: 'tr', td: 'td', th: 'th', caption: 'caption', img: 'img',
 }
-const RICH_VOID = new Set(['br'])
+const RICH_VOID = new Set(['br', 'img'])
+const RAW_TEXT_TAGS = new Set(['script', 'style', 'iframe', 'object', 'embed', 'svg', 'math', 'template'])
 
 /** Teks di antara tag: escape + baris baru lama tetap dihormati. */
 function richText(t: string): string {
@@ -282,69 +285,183 @@ function richText(t: string): string {
   return escapeHtml(clean).replace(/\n/g, '<br>')
 }
 
-/** Rapikan hasil: buang tag kosong dan bungkus teks liar jadi paragraf. */
+function escapeAttr(value: string): string {
+  return escapeHtml(value).replace(/"/g, '&quot;').replace(/'/g, '&#39;')
+}
+
+/** Rapikan hasil tanpa membungkus tabel dalam paragraf yang tidak valid. */
 function tidyRich(html: string): string {
   let out = html
   for (let n = 0; n < 3; n++) {
     out = out.replace(/<(b|i|u|s|sup|sub)>\s*<\/\1>/gi, '')
   }
-  // <br> pengisi di ujung/awal paragraf (khas contenteditable) tidak disimpan
-  out = out.replace(/<br\s*\/?>\s*<\/(p|li)>/gi, '</$1>').replace(/<(p|li)>\s*<br\s*\/?>/gi, '<$1>')
+  out = out.replace(/<br\s*\/?>\s*<\/(p|li)>/gi, '</$1>').replace(/<(p|li)>\s*<br\s*\/?\s*>/gi, '<$1>')
   out = out.replace(/<p>\s*<\/p>/gi, '')
-  const bertag = /<(p|ul|ol|li)\b/i.test(out)
-  if (!bertag && out.trim()) out = `<p>${out}</p>`
+  const hasBlock = /<(p|ul|ol|li|table|thead|tbody|tfoot|tr|td|th|caption)\b/i.test(out)
+  if (!hasBlock && out.trim()) out = `<p>${out}</p>`
   return out.trim()
 }
 
+/** Temukan > di luar tanda kutip; > di dalam atribut tidak memotong tag. */
+function findTagEnd(source: string, start: number): number {
+  let quote = ''
+  for (let i = start + 1; i < source.length; i++) {
+    const char = source[i]
+    if (quote) {
+      if (char === quote) quote = ''
+    } else if (char === '"' || char === "'") {
+      quote = char
+    } else if (char === '>') {
+      return i
+    }
+  }
+  return -1
+}
+
+/** Parser atribut kecil; hasil selalu dibangun ulang, bukan disalin mentah. */
+function parseAttributes(source: string): Map<string, string> {
+  const attrs = new Map<string, string>()
+  let i = 0
+  while (i < source.length) {
+    while (i < source.length && /[\s/]/.test(source[i])) i++
+    if (i >= source.length) break
+    const start = i
+    while (i < source.length && !/[\s=/>]/.test(source[i])) i++
+    const name = source.slice(start, i).toLowerCase()
+    if (!name) { i++; continue }
+    while (i < source.length && /\s/.test(source[i])) i++
+    let value = ''
+    if (source[i] === '=') {
+      i++
+      while (i < source.length && /\s/.test(source[i])) i++
+      const quote = source[i] === '"' || source[i] === "'" ? source[i] : ''
+      if (quote) {
+        i++
+        const valueStart = i
+        while (i < source.length && source[i] !== quote) i++
+        value = source.slice(valueStart, i)
+        if (source[i] === quote) i++
+      } else {
+        const valueStart = i
+        while (i < source.length && !/\s/.test(source[i])) i++
+        value = source.slice(valueStart, i)
+      }
+    }
+    // Sesuai perilaku HTML, atribut duplikat pertama yang dipakai.
+    if (/^[a-z_:][a-z0-9_.:-]*$/.test(name) && !attrs.has(name)) attrs.set(name, value)
+  }
+  return attrs
+}
+
+function numericAttr(value: string | undefined, min: number, max: number): string | undefined {
+  if (value === undefined || value.trim() === '') return undefined
+  const number = Number(value)
+  return Number.isInteger(number) && number >= min && number <= max ? String(number) : undefined
+}
+
+/** Hanya media internal dan data raster base64; SVG/data aktif ditolak. */
+function safeImageSrc(value: string | undefined): string {
+  if (!value) return ''
+  const decoded = decodeEntities(value).trim()
+  const compact = decoded.replace(/[\u0000-\u0020\u007f]/g, '')
+  if (compact.startsWith('/api/v1/media/') && !compact.includes('\\') && !compact.includes('..')) return compact
+  if (/^data:image\/(?:png|jpe?g|gif|webp);base64,[a-z0-9+/=]+$/i.test(compact)) return compact
+  return ''
+}
+
+function renderOpenTag(name: string, attrs: Map<string, string>): string {
+  if (name === 'img') {
+    const src = safeImageSrc(attrs.get('src'))
+    if (!src) return ''
+    let out = `<img src="${escapeAttr(src)}" alt="${escapeAttr(decodeEntities(attrs.get('alt') ?? ''))}"`
+    const title = attrs.get('title')
+    if (title !== undefined) out += ` title="${escapeAttr(decodeEntities(title))}"`
+    const width = numericAttr(attrs.get('width'), 1, 5000)
+    const height = numericAttr(attrs.get('height'), 1, 5000)
+    if (width) out += ` width="${width}"`
+    if (height) out += ` height="${height}"`
+    const loading = attrs.get('loading')?.toLowerCase()
+    if (loading === 'lazy' || loading === 'eager') out += ` loading="${loading}"`
+    return out + '>'
+  }
+  if (name === 'td' || name === 'th') {
+    let out = `<${name}`
+    const colspan = numericAttr(attrs.get('colspan'), 1, 100)
+    const rowspan = numericAttr(attrs.get('rowspan'), 1, 100)
+    if (colspan) out += ` colspan="${colspan}"`
+    if (rowspan) out += ` rowspan="${rowspan}"`
+    const scope = attrs.get('scope')?.toLowerCase()
+    if (scope && ['row', 'col', 'rowgroup', 'colgroup'].includes(scope)) out += ` scope="${scope}"`
+    return out + '>'
+  }
+  if (name === 'ol') {
+    let out = '<ol'
+    const start = numericAttr(attrs.get('start'), -9999, 9999)
+    const type = attrs.get('type')
+    if (start) out += ` start="${start}"`
+    if (type && ['1', 'a', 'A', 'i', 'I'].includes(type)) out += ` type="${type}"`
+    const marker = attrs.get('data-marker')
+    if (marker === 'a' || marker === 'A') out += ` data-marker="${marker}"`
+    return out + '>'
+  }
+  return `<${name}>`
+}
+
 /**
- * HTML bebas → HTML aman berformat (allowlist tag tanpa atribut).
- * `<script>`/`<style>` dibuang beserta isinya; tag lain dilepas tapi teksnya
- * tetap (di-escape), jadi tidak ada jalur XSS.
+ * HTML bebas → HTML aman berformat. Tag/atribut dibangun ulang dari allowlist;
+ * konten script/style/embedded aktif dibuang beserta isinya.
  */
 export function sanitizeRich(raw: string): string {
-  const s = String(raw ?? '')
-  if (!s) return ''
+  const source = String(raw ?? '')
+  if (!source) return ''
   let out = ''
   let i = 0
-  while (i < s.length) {
-    const lt = s.indexOf('<', i)
+  while (i < source.length) {
+    const lt = source.indexOf('<', i)
     if (lt < 0) {
-      out += richText(decodeEntities(s.slice(i)))
+      out += richText(decodeEntities(source.slice(i)))
       break
     }
-    if (lt > i) out += richText(decodeEntities(s.slice(i, lt)))
+    if (lt > i) out += richText(decodeEntities(source.slice(i, lt)))
     i = lt
-    if (s.startsWith('<!--', i)) {
-      const end = s.indexOf('-->', i + 4)
-      i = end < 0 ? s.length : end + 3
+    if (source.startsWith('<!--', i)) {
+      const end = source.indexOf('-->', i + 4)
+      i = end < 0 ? source.length : end + 3
       continue
     }
-    const m = /^<\s*(\/?)\s*([a-zA-Z][a-zA-Z0-9]*)/.exec(s.slice(i))
-    const gt = s.indexOf('>', i)
-    if (!m) {
-      out += '&lt;' // "<" bukan tag (mis. 5 < 10)
+    const end = findTagEnd(source, i)
+    if (end < 0) {
+      // Tag tidak lengkap diperlakukan sebagai teks, bukan dibuang diam-diam.
+      out += richText(decodeEntities(source.slice(i)))
+      break
+    }
+    const token = source.slice(i + 1, end)
+    const match = /^\s*(\/?)\s*([a-zA-Z][a-zA-Z0-9-]*)/.exec(token)
+    if (!match) {
+      if (/^\s*[!?]/.test(token)) { i = end + 1; continue }
+      out += '&lt;'
       i += 1
       continue
     }
-    if (gt < 0) break
-    const name = m[2].toLowerCase()
-    const closing = m[1] === '/'
-    if (name === 'script' || name === 'style') {
-      if (closing) {
-        i = gt + 1
-        continue
-      }
-      const end = s.toLowerCase().indexOf(`</${name}`, gt)
-      const endGt = end < 0 ? -1 : s.indexOf('>', end)
-      i = endGt < 0 ? s.length : endGt + 1
+    const closing = match[1] === '/'
+    const name = match[2].toLowerCase()
+    if (RAW_TEXT_TAGS.has(name)) {
+      if (closing) { i = end + 1; continue }
+      const close = new RegExp(`</\\s*${name}(?:\\s[^>]*)?>`, 'ig')
+      close.lastIndex = end + 1
+      const found = close.exec(source)
+      i = found ? close.lastIndex : source.length
       continue
     }
     const mapped = RICH_TAGS[name]
     if (mapped) {
-      if (closing && !RICH_VOID.has(mapped)) out += `</${mapped}>`
-      else if (!closing) out += `<${mapped}>`
+      if (closing) {
+        if (!RICH_VOID.has(mapped)) out += `</${mapped}>`
+      } else {
+        out += renderOpenTag(mapped, parseAttributes(token.slice(match[0].length)))
+      }
     }
-    i = gt + 1
+    i = end + 1
   }
   return tidyRich(out)
 }

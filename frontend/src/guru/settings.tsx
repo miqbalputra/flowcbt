@@ -1,35 +1,48 @@
 // Pengaturan (§11): profil guru/admin, keamanan akun, tema, kelola guru + restrict kelas.
 // Profil: PUT /auth/me {name?, phone?, password?}; kelola guru: GET/POST /teachers, PUT/DELETE /teachers/{id}
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { api } from '@/lib/api'
+import { api, getStaffTabBinding, isStaffTabBindingCurrent } from '@/lib/api'
 import { send } from './rpc'
 import { toast } from '@/components/toast'
 import { Modal } from '@/components/modal'
 import { ConfirmDialog } from '@/components/modal'
 import { ThemeToggle } from '@/components/ThemeToggle'
+import TwoFAPanel from './TwoFA'
 import { Callout, EmptyState, ErrorBox, PageHeader, Panel, SkeletonRows, TableToolbar } from './ui'
 import { asDict, asList, copyText, errMessage, ROLE_LABELS, unwrap, unwrapList, qRows } from './types'
 import { IconKey, IconPlus, IconSettings, IconShield, IconStudents, IconSun } from '@/components/icons'
+import { useAuth } from '@/stores/auth'
 
 type Teacher = { id: string; name: string; email: string; role: string; class_ids: string[] }
 
 export default function Settings() {
   const qc = useQueryClient()
-  const me = useQuery({ queryKey: ['auth', 'me'], queryFn: async () => unwrap(await api('/auth/me')) })
-  const teachers = useQuery({ queryKey: ['teachers'], queryFn: async () => unwrapList(await api('/teachers')) })
-  const classes = useQuery({ queryKey: ['classes', 'settings'], queryFn: async () => unwrapList(await api('/classes')) })
+  const { session } = useAuth()
+  const isOwner = session?.kind === 'staff' && session.role === 'owner'
+  const tabBinding = getStaffTabBinding()
+  const me = useQuery({
+    queryKey: ['auth', 'me', tabBinding.accountId, tabBinding.generation],
+    queryFn: async () => unwrap(await api('/auth/me', {
+      scope: 'staff', refresh: false, redirectOnUnauthorized: false, sessionBinding: tabBinding,
+    })),
+    enabled: Boolean(tabBinding.accessToken) && isStaffTabBindingCurrent(tabBinding),
+  })
 
   const m = me.data ? asDict(me.data.user ?? me.data) : {}
   const [name, setName] = useState('')
   const [phone, setPhone] = useState('')
   const [password, setPassword] = useState('')
-  const [profileFilled, setProfileFilled] = useState(false)
-  if (!profileFilled && (m.name || m.full_name)) {
-    setProfileFilled(true)
-    setName(String(m.full_name ?? m.name ?? ''))
-    setPhone(String(m.phone ?? ''))
-  }
+  const profileKey = useRef('')
+  useEffect(() => {
+    if (!me.data) return
+    const user = asDict(asDict(me.data).user ?? me.data)
+    const key = String(user.id ?? user.user_id ?? user.email ?? '')
+    if (!key || profileKey.current === key) return
+    profileKey.current = key
+    setName(String(user.full_name ?? user.name ?? ''))
+    setPhone(String(user.phone ?? ''))
+  }, [me.data])
 
   // kelola guru
   const [editT, setEditT] = useState<null | { id?: string; name: string; email: string; role: string; class_ids: string[] }>(null)
@@ -38,12 +51,27 @@ export default function Settings() {
   const [tempPass, setTempPass] = useState<{ email: string; temp_password: string } | null>(null)
   const [deleting, setDeleting] = useState<Teacher | null>(null)
 
+  // Endpoint owner-only tidak boleh dipanggil untuk guru biasa. Daftar kelas
+  // baru dimuat saat dialog kelola guru benar-benar dibuka.
+  const teachers = useQuery({
+    queryKey: ['teachers'],
+    queryFn: async () => unwrapList(await api('/teachers')),
+    enabled: isOwner,
+  })
+  const classes = useQuery({
+    queryKey: ['classes', 'settings'],
+    queryFn: async () => unwrapList(await api('/classes')),
+    enabled: isOwner && Boolean(editT),
+  })
+
   async function saveProfile() {
+    if (name.trim().length < 2) { toast('Nama minimal 2 karakter', 'error'); return }
+    if (password && password.length < 8) { toast('Password baru minimal 8 karakter', 'error'); return }
     setBusy(true)
     try {
       await send('/auth/me', ({
-          name: name.trim() || undefined,
-          phone: phone.trim() || undefined,
+          name: name.trim(),
+          phone: phone.trim(),
           password: password || undefined,
         }), 'PUT')
       setPassword('')
@@ -65,21 +93,30 @@ export default function Settings() {
   }
 
   async function saveTeacher() {
-    if (!editT) return
+    if (!isOwner || !editT) return
+    if (editT.name.trim().length < 2) { toast('Nama guru minimal 2 karakter', 'error'); return }
     if (!editT.id && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(editT.email)) { toast('Email guru tidak valid', 'error'); return }
     setBusy(true)
     try {
       if (editT.id) {
-        await send(`/teachers/${editT.id}`, ({ name: editT.name.trim() || undefined, role: editT.role, class_ids: editT.class_ids }), 'PUT')
-        toast('Data guru diperbarui', 'success')
+        const isSelf = session?.kind === 'staff' && editT.id === session.userId
+        await send(`/teachers/${editT.id}`, ({
+          ...(!isSelf ? { role: editT.role } : {}),
+          class_restriction: editT.class_ids,
+        }), 'PUT')
+        toast('Akses guru diperbarui', 'success')
       } else {
-        const res = unwrap(await send('/teachers', { email: editT.email.trim(), full_name: editT.name.trim() }, 'POST'))
+        const res = unwrap(await send('/teachers', {
+          name: editT.name.trim(),
+          email: editT.email.trim(),
+          role: 'teacher',
+        }, 'POST'))
         const d = asDict(res)
         setTempPass({
           email: String(d.email ?? editT.email),
           temp_password: String(d.temp_password ?? '—'),
         })
-        toast('Undangan guru terkirim', 'success')
+        toast('Guru ditambahkan', 'success')
       }
       setEditT(null)
       void qc.invalidateQueries({ queryKey: ['teachers'] })
@@ -91,11 +128,11 @@ export default function Settings() {
   }
 
   async function delTeacher() {
-    if (!deleting) return
+    if (!isOwner || !deleting || (session?.kind === 'staff' && deleting.id === session.userId)) return
     setBusy(true)
     try {
       await api(`/teachers/${deleting.id}`, { method: 'DELETE' })
-      toast('Guru dihapus', 'success')
+      toast('Guru dinonaktifkan', 'success')
       setDeleting(null)
       void qc.invalidateQueries({ queryKey: ['teachers'] })
     } catch (err) {
@@ -105,20 +142,22 @@ export default function Settings() {
     }
   }
 
-  const teacherRows = qRows(teachers)
-  const classRows = qRows(classes)
-  const myRole = String(m.role ?? '')
+  const teacherRows = isOwner ? qRows(teachers) : []
+  const classRows = isOwner ? qRows(classes) : []
+  const myRole = session?.kind === 'staff' ? session.role : String(m.role ?? '')
+  const canUse2FA = ['owner', 'teacher', 'superadmin'].includes(myRole)
 
   return (
     <div className="space-y-4">
       <PageHeader
         eyebrow="Akun & Lembaga"
         title="Pengaturan"
-        desc="Profil Anda, keamanan akun, tampilan, dan akses guru."
+        desc={isOwner ? 'Profil Anda, keamanan akun, tampilan, dan akses guru.' : 'Profil Anda, keamanan akun, dan tampilan.'}
         icon={<IconSettings size={18} />}
       />
 
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,1.55fr)_minmax(0,1fr)]">
+      <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-[minmax(0,1.55fr)_minmax(0,1fr)]">
+        <div className="space-y-4">
         {/* profil + keamanan (PUT /auth/me) */}
         <Panel
           title="Profil & keamanan"
@@ -193,6 +232,8 @@ export default function Settings() {
             </div>
           )}
         </Panel>
+        <TwoFAPanel active={canUse2FA} />
+        </div>
 
         {/* tampilan */}
         <Panel title="Tampilan" icon={<IconSun size={15} />}>
@@ -207,7 +248,8 @@ export default function Settings() {
         </Panel>
       </div>
 
-      {/* kelola guru (admin sekolah) */}
+      {/* kelola guru hanya dirender untuk owner; non-owner tidak memicu fetch */}
+      {isOwner && (
       <Panel
         title="Kelola guru"
         icon={<IconStudents size={15} />}
@@ -218,7 +260,7 @@ export default function Settings() {
             className="btn-primary btn-sm"
             onClick={() => setEditT({ name: '', email: '', role: 'teacher', class_ids: [] })}
           >
-            <IconPlus size={14} /> Undang guru
+            <IconPlus size={14} /> Tambah guru
           </button>
         }
         footer={<span className="hint">Batasi akses kelas bila guru hanya boleh mengelola kelas tertentu.</span>}
@@ -239,7 +281,7 @@ export default function Settings() {
           </div>
         ) : teacherRows.length === 0 ? (
           <EmptyState icon={<IconStudents size={20} />} title="Belum ada guru lain">
-            Undang rekan guru lewat tombol "Undang guru" di kanan atas.
+            Tambahkan rekan guru lewat tombol "Tambah guru" di kanan atas.
           </EmptyState>
         ) : (
           <div className="table-scroll">
@@ -256,7 +298,7 @@ export default function Settings() {
               <tbody>
                 {teacherRows.map((t, i) => {
                   const teacher = asDict(t)
-                  const ids = asList(teacher.class_ids ?? teacher.restricted_class_ids ?? []).map(String)
+                  const ids = asList(teacher.class_restriction ?? teacher.class_ids ?? teacher.restricted_class_ids ?? []).map(String)
                   const roleLabel = ROLE_LABELS[String(teacher.role ?? 'teacher')] ?? String(teacher.role ?? '—')
                   return (
                     <tr key={teacher.id ?? i}>
@@ -281,19 +323,21 @@ export default function Settings() {
                           >
                             Atur
                           </button>
-                          <button
-                            type="button"
-                            className="btn-quiet btn-sm"
-                            onClick={() => setDeleting({
-                              id: String(teacher.id ?? ''),
-                              name: String(teacher.name ?? ''),
-                              email: String(teacher.email ?? ''),
-                              role: String(teacher.role ?? 'teacher'),
-                              class_ids: ids,
-                            })}
-                          >
-                            Hapus
-                          </button>
+                          {String(teacher.id ?? '') !== (session?.kind === 'staff' ? session.userId : '') && (
+                            <button
+                              type="button"
+                              className="btn-quiet btn-sm"
+                              onClick={() => setDeleting({
+                                id: String(teacher.id ?? ''),
+                                name: String(teacher.name ?? ''),
+                                email: String(teacher.email ?? ''),
+                                role: String(teacher.role ?? 'teacher'),
+                                class_ids: ids,
+                              })}
+                            >
+                              Nonaktifkan
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -304,17 +348,18 @@ export default function Settings() {
           </div>
         )}
       </Panel>
+      )}
 
-      {/* modal undang/atur guru */}
+      {/* modal tambah/atur guru */}
       <Modal
-        open={!!editT && !tempPass}
+        open={isOwner && !!editT && !tempPass}
         onClose={() => setEditT(null)}
-        title={editT?.id ? 'Atur Guru' : 'Undang Guru'}
+        title={editT?.id ? 'Atur Akses Guru' : 'Tambah Guru'}
         footer={
           <>
             <button type="button" className="btn-ghost" onClick={() => setEditT(null)} disabled={busy}>Batal</button>
             <button type="button" className="btn-primary" onClick={() => void saveTeacher()} disabled={busy}>
-              {busy ? 'Menyimpan…' : editT?.id ? 'Simpan' : 'Undang'}
+              {busy ? 'Menyimpan…' : editT?.id ? 'Simpan' : 'Tambah'}
             </button>
           </>
         }
@@ -328,14 +373,16 @@ export default function Settings() {
                 <input
                   id="t-name"
                   className="input"
+                  disabled={Boolean(editT?.id)}
                   value={editT?.name ?? ''}
                   onChange={e => setEditT(t => (t ? { ...t, name: e.target.value } : t))}
                   placeholder="Ibu Rina"
                 />
+                {editT?.id && <p className="hint mt-1">Nama akun tidak dapat diubah melalui endpoint akses guru.</p>}
               </div>
               <div>
                 <label className="label" htmlFor="t-email">
-                  Email {editT?.id ? <span className="font-normal text-muted">(tidak bisa diubah)</span> : '(token undangan dikirim)'}
+                  Email {editT?.id ? <span className="font-normal text-muted">(tidak bisa diubah)</span> : <span className="font-normal text-muted">(dipakai untuk masuk)</span>}
                 </label>
                 <input
                   id="t-email"
@@ -357,17 +404,23 @@ export default function Settings() {
               <select
                 id="t-role"
                 className="input"
+                disabled={session?.kind === 'staff' && editT?.id === session.userId}
                 value={editT?.role ?? 'teacher'}
                 onChange={e => setEditT(t => (t ? { ...t, role: e.target.value } : t))}
               >
-                <option value="owner">Admin Sekolah</option>
+                {editT?.id && <option value="owner">Admin Sekolah</option>}
                 <option value="teacher">Guru</option>
               </select>
+              {session?.kind === 'staff' && editT?.id === session.userId && (
+                <p className="hint mt-1">Peran akun sendiri tidak dapat diubah.</p>
+              )}
             </div>
             <div className="mt-3">
               <div className="label">Batasi akses kelas — kosongkan bila semua kelas</div>
               <div className="max-h-48 space-y-1 overflow-y-auto rounded-md border border-border bg-canvas p-1.5">
-                {classRows.length === 0 ? (
+                {classes.isLoading ? (
+                  <p className="px-1.5 py-2 text-xs text-muted">Memuat kelas…</p>
+                ) : classRows.length === 0 ? (
                   <p className="px-1.5 py-2 text-xs text-muted">Belum ada kelas untuk dipilih.</p>
                 ) : (
                   classRows.map((c, i) => {
@@ -401,12 +454,12 @@ export default function Settings() {
 
       {/* kartu password sementara */}
       <Modal
-        open={!!tempPass}
+        open={isOwner && !!tempPass}
         onClose={() => setTempPass(null)}
-        title="Sampai di sini dulu — password sementara"
+        title="Password sementara guru"
         footer={<button type="button" className="btn-primary" onClick={() => setTempPass(null)}>Tutup</button>}
       >
-        <p className="text-sm text-muted">Password awal guru (belum bisa direset ulang sebelum pertama login):</p>
+        <p className="text-sm text-muted">Password awal untuk akun yang baru dibuat. Bagikan melalui kanal aman:</p>
         <div className="flex items-center gap-2 rounded-md border border-border bg-canvas p-3">
           <div className="min-w-0 flex-1 text-sm">
             <div className="truncate">{tempPass?.email}</div>
@@ -420,13 +473,14 @@ export default function Settings() {
             Salin
           </button>
         </div>
-        <p className="hint">Bagikan lewat kanal aman — guru diminta ganti password di login pertama.</p>
+        <p className="hint">Bagikan lewat kanal aman — guru sebaiknya mengganti password setelah masuk.</p>
       </Modal>
 
       <ConfirmDialog
-        open={!!deleting}
-        title="Hapus guru?"
-        message={`Hapus akses ${deleting?.name ?? ''} (${deleting?.email ?? ''})? Soal & ujian miliknya tetap tersimpan.`}
+        open={isOwner && !!deleting}
+        title="Nonaktifkan guru?"
+        message={`Cabut akses ${deleting?.name ?? ''} (${deleting?.email ?? ''})? Akun ditangguhkan, bukan dihapus; soal & ujian tetap tersimpan.`}
+        confirmLabel="Ya, nonaktifkan"
         danger
         busy={busy}
         onConfirm={delTeacher}

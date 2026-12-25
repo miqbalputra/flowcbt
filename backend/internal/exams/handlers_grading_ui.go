@@ -13,11 +13,51 @@ import (
 	"net/http"
 	"time"
 
+	"flowcbt/backend/internal/auth"
 	"flowcbt/backend/internal/ctxinfo"
 	"flowcbt/backend/internal/httpx"
 
 	"github.com/jackc/pgx/v5"
 )
+
+// staffClaims adalah pemeriksaan lapis kedua untuk handler sensitif. Role saja
+// tidak cukup: token siswa tidak boleh diterima walaupun router keliru dipasang
+// tanpa middleware role.
+func staffClaims(c *auth.Claims) bool {
+	if c == nil || c.Typ != "staff" {
+		return false
+	}
+	switch c.Role {
+	case "owner", "teacher", "superadmin":
+		return true
+	default:
+		return false
+	}
+}
+
+func requireStaff(w http.ResponseWriter, r *http.Request) bool {
+	c := ctxinfo.Claims(r.Context())
+	if c == nil {
+		httpx.Error(w, httpx.ErrUnauthorized)
+		return false
+	}
+	if !staffClaims(c) {
+		httpx.Error(w, httpx.ErrForbidden)
+		return false
+	}
+	return true
+}
+
+// staffHandler melindungi handler staf yang implementasinya berada di berkas
+// lain, tanpa mengubah kontrak handler tersebut.
+func staffHandler(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !requireStaff(w, r) {
+			return
+		}
+		next(w, r)
+	}
+}
 
 type attemptMetaGrading struct {
 	ID             string     `json:"id"`
@@ -62,6 +102,9 @@ type gradingView struct {
 }
 
 func (m *Module) getGrading(w http.ResponseWriter, r *http.Request) {
+	if !requireStaff(w, r) {
+		return
+	}
 	tenantID := ctxinfo.TenantID(r.Context())
 	attemptID, err := urlUUID(r, "attemptID")
 	if err != nil {
@@ -170,6 +213,9 @@ func hasUngradedEssay(ctx context.Context, tx pgx.Tx, attemptID string) bool {
 // putAnswerScore guru memberi skor pada satu jawaban (uraian atau override
 // soal objektif) + alasan walau opsional — selalu masuk audit log (FR-8.3).
 func (m *Module) putAnswerScore(w http.ResponseWriter, r *http.Request) {
+	if !requireStaff(w, r) {
+		return
+	}
 	tenantID := ctxinfo.TenantID(r.Context())
 	attemptID, err := urlUUID(r, "attemptID")
 	if err != nil {

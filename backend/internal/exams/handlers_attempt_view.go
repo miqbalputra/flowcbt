@@ -4,6 +4,7 @@ package exams
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"net/http"
 	"time"
@@ -66,6 +67,94 @@ type attemptMeta struct {
 	ExamPaused      bool       `json:"exam_paused"`
 }
 
+// attemptStatusMeta adalah subset metadata attempt untuk polling ringan.
+// Sengaja tidak memuat skor, jawaban, konfigurasi proktor, atau paket soal.
+type attemptStatusMeta struct {
+	ID         string     `json:"id"`
+	Status     string     `json:"status"`
+	ExamID     string     `json:"exam_id"`
+	ExamName   string     `json:"exam_name"`
+	ExamCode   string     `json:"exam_code"`
+	StartedAt  *time.Time `json:"started_at"`
+	DeadlineAt *time.Time `json:"deadline_at"`
+}
+
+// attemptStatusView mengikuti kontrak status ringan frontend: status dan
+// metadata ujian tersedia di level atas, sedangkan timer berada di attempt.
+type attemptStatusView struct {
+	Status        string            `json:"status"`
+	Attempt       attemptStatusMeta `json:"attempt"`
+	ExamName      string            `json:"exam_name"`
+	ExamCode      string            `json:"exam_code"`
+	QuestionCount int               `json:"question_count"`
+	ServerTime    time.Time         `json:"server_time"`
+}
+
+// loadAttemptStatus memuat status setelah ownership JWT student+SID diverifikasi
+// oleh loader bersama. COUNT dilakukan di SQL tanpa membaca/meng-assemble soal,
+// answer_key, jawaban, atau rules sensitif.
+func loadAttemptStatus(ctx context.Context, tx pgx.Tx, r *http.Request, tenantID, attemptID string) (attemptStatusView, error) {
+	var out attemptStatusView
+	a, err := loadAttemptOwned(ctx, tx, r, attemptID)
+	if err != nil {
+		return out, err
+	}
+
+	var examID, examName, examCode string
+	var questionCount int
+	err = tx.QueryRow(ctx, `
+		SELECT e.id::text, e.name, e.exam_code,
+			(SELECT COUNT(1) FROM questions q
+			 WHERE q.set_version_id=e.question_set_version_id) AS question_count
+		FROM exams e
+		WHERE e.id=$1 AND e.tenant_id=$2`, a.ExamID, tenantID).
+		Scan(&examID, &examName, &examCode, &questionCount)
+	if err != nil {
+		if err == pgx.ErrNoRows {
+			return out, httpx.NewErr(http.StatusNotFound, "NOT_FOUND", "Attempt tidak ditemukan")
+		}
+		return out, err
+	}
+
+	out = attemptStatusView{
+		Status: a.Status,
+		Attempt: attemptStatusMeta{
+			ID: a.ID, Status: a.Status, ExamID: examID,
+			ExamName: examName, ExamCode: examCode,
+			StartedAt: a.StartedAt, DeadlineAt: a.DeadlineAt,
+		},
+		ExamName: examName, ExamCode: examCode, QuestionCount: questionCount,
+	}
+	return out, nil
+}
+
+// getAttemptStatus melayani GET /attempts/{attemptID}/status dan alias
+// /student/attempts/{attemptID}/status tanpa mengunduh paket pengerjaan.
+func (m *Module) getAttemptStatus(w http.ResponseWriter, r *http.Request) {
+	tenantID, okT := m.tenant(w, r)
+	if !okT {
+		return
+	}
+	attemptID, err := urlUUID(r, "attemptID")
+	if err != nil {
+		httpx.Error(w, err)
+		return
+	}
+
+	var out attemptStatusView
+	err = m.a.DB.WithTenant(r.Context(), tenantID, func(tx pgx.Tx) error {
+		var loadErr error
+		out, loadErr = loadAttemptStatus(r.Context(), tx, r, tenantID, attemptID)
+		return loadErr
+	})
+	if err != nil {
+		httpx.Error(w, err)
+		return
+	}
+	out.ServerTime = nowTS()
+	ok(w, out)
+}
+
 // packageView isi paket.
 type packageView struct {
 	Questions      []packageQuestion `json:"questions"`
@@ -86,8 +175,8 @@ func (m *Module) getAttempt(w http.ResponseWriter, r *http.Request) {
 
 	var out attemptView
 	err = m.a.DB.WithTenant(ctx, tenantID, func(tx pgx.Tx) error {
-		// Kepemilikan: pemilik (student_id=SID) atau device_token cocok (guest
-		// berganti perangkat disajikan data attempt sama, FR-6.5).
+		// Kepemilikan selalu JWT student+SID. Cookie perangkat hanya faktor
+		// tambahan yang terikat pada attempt+SID, bukan fallback identitas.
 		a, err := loadAttemptOwned(ctx, tx, r, attemptID)
 		if err != nil {
 			return err
@@ -237,22 +326,70 @@ func assembleQuestions(ctx context.Context, tx pgx.Tx, a *attemptRecord,
 	return out, nil
 }
 
-// loadAttemptOwned cek kepemilikan attempt oleh siswa pemanggil (atau device
-// cookie yang sama — resume lintas reload). Bukan pemilik → 404 (AC-9).
+// loadAttemptOwned cek identitas JWT student terhadap student_id attempt.
+// Cookie fdev tidak pernah menjadi fallback identitas. Bukan pemilik → 404 (AC-9).
 func loadAttemptOwned(ctx context.Context, tx pgx.Tx, r *http.Request, attemptID string) (*attemptRecord, error) {
 	a, err := loadAttempt(ctx, tx, attemptID)
 	if err != nil {
 		return nil, err
 	}
-	sid := ctxinfo.StudentID(r.Context())
-	if sid != "" && a.StudentID == sid {
-		return a, nil
+	if err := ensureAttemptOwned(a, r); err != nil {
+		return nil, err
 	}
-	// Fallback perangkat: cookie fdev sama dengan device_token attempt.
-	if c, cerr := r.Cookie(deviceCookieName); cerr == nil && c.Value != "" && a.DeviceToken == c.Value {
-		return a, nil
+	return a, nil
+}
+
+// loadAttemptForUpdate mengunci baris attempt sampai transaksi selesai. Kunci
+// ini dipakai oleh jalur mutasi agar pemeriksaan status dan efek event tidak
+// terpisah oleh race dengan submit/finalisasi pada transaksi lain.
+func loadAttemptForUpdate(ctx context.Context, tx pgx.Tx, attemptID string) (*attemptRecord, error) {
+	a, err := scanAttemptRecord(tx.QueryRow(ctx,
+		`SELECT `+attemptSelect+` FROM attempts WHERE id=$1 FOR UPDATE`, attemptID))
+	if err != nil {
+		if err == pgx.ErrNoRows {
+			return nil, httpx.NewErr(http.StatusNotFound, "NOT_FOUND", "Attempt tidak ditemukan")
+		}
+		return nil, err
 	}
-	return nil, httpx.NewErr(http.StatusNotFound, "NOT_FOUND", "Attempt tidak ditemukan")
+	return a, nil
+}
+
+// loadAttemptOwnedForUpdate adalah varian mengunci dari loadAttemptOwned.
+// Kepemilikan tetap diperiksa setelah baris dimuat; ID milik tenant lain atau
+// milik siswa lain tetap disamarkan sebagai 404.
+func loadAttemptOwnedForUpdate(ctx context.Context, tx pgx.Tx, r *http.Request, attemptID string) (*attemptRecord, error) {
+	a, err := loadAttemptForUpdate(ctx, tx, attemptID)
+	if err != nil {
+		return nil, err
+	}
+	if err := ensureAttemptOwned(a, r); err != nil {
+		return nil, err
+	}
+	return a, nil
+}
+
+func ensureAttemptOwned(a *attemptRecord, r *http.Request) error {
+	claims := ctxinfo.Claims(r.Context())
+	if claims == nil || claims.Role != "student" || claims.Typ != "student" {
+		return httpx.NewErr(http.StatusNotFound, "NOT_FOUND", "Attempt tidak ditemukan")
+	}
+	sid := claims.SID
+	if sid == "" || a.StudentID == "" || a.StudentID != sid {
+		return httpx.NewErr(http.StatusNotFound, "NOT_FOUND", "Attempt tidak ditemukan")
+	}
+
+	// Cookie bound hanya faktor tambahan setelah SID terverifikasi. Format baru
+	// yang terbukti tidak cocok ditolak; cookie legacy/malformed diabaikan dan
+	// tidak pernah diterima sebagai bukti kepemilikan.
+	if c, cerr := r.Cookie(deviceCookieName); cerr == nil && c.Value != "" {
+		if _, _, _, ok := parseDeviceTokenBinding(c.Value); ok {
+			if !validDeviceTokenForAttempt(c.Value, a.ID, sid) ||
+				subtle.ConstantTimeCompare([]byte(c.Value), []byte(a.DeviceToken)) != 1 {
+				return httpx.NewErr(http.StatusNotFound, "NOT_FOUND", "Attempt tidak ditemukan")
+			}
+		}
+	}
+	return nil
 }
 
 // loadStimuli stimulus per versi (untuk tampilan AKM).
@@ -324,7 +461,8 @@ func serializeAnswer(v any) json.RawMessage {
 // GET /student/attempts/{attemptID}/result — hasil per soal (FR-5.4)
 // ---------------------------------------------------------------------------
 
-// resultQuestion satu soal dalam hasil.
+// resultQuestion satu soal dalam hasil. Struct ini hanya dirakit oleh
+// getResult setelah gate ScoreReleased; jangan kembalikan pada jalur hidden.
 type resultQuestion struct {
 	QuestionID  string          `json:"question_id"`
 	IsCorrect   *bool           `json:"is_correct"` // null = menunggu guru
@@ -336,8 +474,8 @@ type resultQuestion struct {
 
 // attemptResult hasil attempt (setelah rilis nilai).
 type attemptResult struct {
-	Score             *float64         `json:"score"`
-	FinalScore        *float64         `json:"final_score"`
+	Score             *float64         `json:"score,omitempty"`
+	FinalScore        *float64         `json:"final_score,omitempty"`
 	PenaltyPoints     float64          `json:"penalty_points"`
 	Status            string           `json:"status"`
 	FinalScorePending bool             `json:"final_score_pending"`
@@ -460,8 +598,8 @@ type historyItem struct {
 	StartedAt       *time.Time `json:"started_at"`
 	SubmittedAt     *time.Time `json:"submitted_at"`
 	DurationSeconds *int64     `json:"duration_seconds"`
-	Score           *float64   `json:"score"`
-	FinalScore      *float64   `json:"final_score"`
+	Score           *float64   `json:"score,omitempty"`
+	FinalScore      *float64   `json:"final_score,omitempty"`
 	Status          string     `json:"status_attempt"`
 	CheatingStatus  string     `json:"cheating_status"`
 }
