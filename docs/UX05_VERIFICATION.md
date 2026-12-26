@@ -35,8 +35,20 @@ audit 24 Nov 2026 dan tes browser runner (`attempt-keyboard.browser.test.mjs`,
   disabled (bukan `<a>` tanpa `href` dengan `aria-label`), dan kelas `opacity-40/50`
   dihapus sehingga kontras tidak gagal.
 
+## Gerbang otomatis di repository & CI
+
+- `frontend/e2e/a11y-audit.mjs`: audit axe + target sentuh + overflow seperti tabel di atas
+  (rute publik, guru terautentikasi, siswa yang tersedia).
+- `frontend/e2e/keyboard-zoom-audit.mjs`: **19 cek lulus**: alur login staf keyboard-only,
+  focus order email → password, `Ctrl+K` Command Palette + panah + Enter membuka bantuan,
+  Escape menutup palette/panel bantuan, tombol bantuan keyboard, dan **zoom 200%**
+  (viewport efektif 640 px) tanpa overflow pada 8 rute guru + 2 rute login siswa.
+- Keduanya berjalan di job CI `postgresql` (step “Axe, keyboard, and zoom 200% accessibility
+  gate”) dan mengunggah artifact `frontend-a11y-audit`.
+
 ## Yang belum diverifikasi manual
 
-- Uji keyboard & pembaca layar manual menyeluruh untuk seluruh alur inti.
-- Uji zoom teks 200% dan uji tugas siswa/guru dengan participant nyata.
+- Uji pembaca layar manual menyeluruh (NVDA/VoiceOver) untuk seluruh alur inti
+  (keyboard & zoom 200% sudah diaudit otomatis).
+- Uji tugas siswa/guru dengan partisipan nyata.
 - Audit rute siswa yang membutuhkan attempt aktif (perlu seed ujian aktif di staging).

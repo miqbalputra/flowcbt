@@ -54,6 +54,27 @@ WHERE status='published' AND now() BETWEEN open_at AND close_at;
 
 Template lengkap ada di `scripts/explain-hotpaths.sql`.
 
+## 3b. Hasil benchmark lokal (26 Des 2026)
+
+Dijalankan pada cluster PostgreSQL 16 sementara (embedded-postgres) dengan
+migrasi 0001–0021 dan data sintetis: **5.030 siswa, 300 attempt aktif,
+9.000 event, 2.100 jawaban** — bukan pengganti staging/produksi, hanya bukti
+awal bentuk rencana & perbandingan query.
+
+| Query / pengukuran | Hasil lokal |
+|---|---:|
+| Daftar siswa keyset halaman 50 (rata-rata 30 run) | **4,95 ms** |
+| Daftar siswa lama `OFFSET 1250` (rata-rata 30 run) | **11,95 ms** |
+| Live detail 300 attempt: aktivitas terakhir + jawaban + pelanggaran | **7,26 ms** |
+| Index `idx_attempt_events_attempt_server_ts` | **terpakai** (`Index Only Scan`, 300 loop) |
+| Index `idx_answers_attempt` | **terpakai** (`Bitmap Index Scan`, 300 loop) |
+| Jendela ujian published | 0,011 ms (1 baris) |
+
+Catatan: pada dataset kecil tersebut planner masih memilih seq scan untuk
+daftar siswa (5030 baris); keyset tetap ~59% lebih cepat daripada OFFSET.
+Pengukuran pada perangkat staging, data acuan penuh, dan beban konkuren
+(100 siswa sync bersamaan, guru memantau) tetap menjadi gate staging.
+
 ## 4. Kapasitas aman & replika
 
 - Satu API proses memakai cache/singleflight **in-memory**; SSE/realtime tidak

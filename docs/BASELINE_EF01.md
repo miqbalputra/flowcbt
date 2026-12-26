@@ -75,8 +75,8 @@ non-blocking (`--enforce` belum diaktifkan) sampai baseline stabil di staging.
 | Typecheck + test Node `.mjs` (termasuk tes salinan UX-01, precache, offline) | `scripts/test-frontend.sh` → job `frontend` CI | aktif |
 | Laporan anggaran bundel & precache | `scripts/frontend-budget.mjs` di job `frontend` CI + artifact `frontend-budget-report` | aktif (mode laporan) |
 | Smoke E2E API (53 cek) + k6 correctness | job `postgresql` CI | aktif |
-| Audit aksesibilitas axe browser | `web/e2e/axe-audit.ts` (warisan `web/`) | **belum dipindah ke `frontend/`**; perlu suite Playwright frontend |
-| Web Vitals lapangan (p75 LCP/INP/CLS) | belum ada instrumentasi | **belum** |
+| Audit aksesibilitas axe browser + keyboard + zoom 200% | `frontend/e2e/a11y-audit.mjs` & `keyboard-zoom-audit.mjs` di job `postgresql` CI | aktif (116 cek axe = 0, 19 cek keyboard/zoom lulus; lihat `docs/UX05_VERIFICATION.md`) |
+| Web Vitals lapangan (p75 LCP/INP/CLS) | Instrumentasi klien EF-07 + halaman `/telemetry` | instrumentasi aktif; angka lapangan menunggu pengguna nyata/staging |
 
 ## 4. Lima bottleneck teratas (berdasarkan bukti saat ini)
 

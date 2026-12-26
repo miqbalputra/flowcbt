@@ -808,6 +808,61 @@ jobs:
           python tests/smoke_e2e.py
           k6 run --no-color deploy/loadtest/k6-correctness.js
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            frontend/e2e/package-lock.json
+      - name: Install frontend + e2e browser dependencies
+        run: |
+          set -euo pipefail
+          npm --prefix frontend ci --no-audit --no-fund
+          npm --prefix frontend/e2e ci --no-audit --no-fund
+          (cd frontend/e2e && npx playwright install --with-deps chromium)
+
+      - name: Axe, keyboard, and zoom 200% accessibility gate
+        run: |
+          set -euo pipefail
+          mkdir -p "$UPLOAD_DIR"
+          env DATABASE_URL="$DATABASE_URL" DATABASE_APP_URL="$DATABASE_APP_URL" \
+            "$RUNNER_TEMP/flowcbt-api" >"$RUNNER_TEMP/api-a11y.log" 2>&1 &
+          api_pid=$!
+          cleanup() {
+            kill "$api_pid" 2>/dev/null || true
+            wait "$api_pid" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          ready=0
+          for _ in {1..60}; do
+            if curl -fsS --max-time 2 http://127.0.0.1:18080/readyz >/dev/null; then
+              ready=1
+              break
+            fi
+            if ! kill -0 "$api_pid" 2>/dev/null; then
+              cat "$RUNNER_TEMP/api-a11y.log"
+              exit 1
+            fi
+            sleep 1
+          done
+          test "$ready" -eq 1
+          export AUDIT_API='http://127.0.0.1:18080/api/v1'
+          export VITE_PROXY_TARGET='http://127.0.0.1:18080'
+          export AUDIT_TEACHER_EMAIL='guru@demo.cbt'
+          export AUDIT_TEACHER_PASSWORD='Guru#12345'
+          export AUDIT_STUDENT_USERNAME='siswa2012'
+          export AUDIT_STUDENT_PASSWORD='Siswa#123'
+          node frontend/e2e/a11y-audit.mjs | tee "$RUNNER_TEMP/a11y-audit.json"
+          node frontend/e2e/keyboard-zoom-audit.mjs | tee "$RUNNER_TEMP/keyboard-zoom-audit.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: frontend-a11y-audit
+          path: |
+            ${{ runner.temp }}/a11y-audit.json
+            ${{ runner.temp }}/keyboard-zoom-audit.json
+
       - name: Always remove disposable PostgreSQL container and volumes
         if: ${{ always() }}
         run: |
