@@ -229,6 +229,9 @@ func (m *Module) studentStart(w http.ResponseWriter, r *http.Request) {
 		if now.After(e.CloseAt) {
 			return httpx.NewErr(http.StatusForbidden, "EXAM_CLOSED", "Waktu ujian sudah ditutup")
 		}
+		if err := ensureAndroidDeviceGate(ctx, tx, e.antiCheat(), sid, r); err != nil {
+			return err
+		}
 
 		// (b) Data siswa & aturan login_mode.
 		var stuName string

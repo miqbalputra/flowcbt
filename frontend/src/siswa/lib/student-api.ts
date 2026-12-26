@@ -19,6 +19,7 @@ import {
 import { buildGuestLoginBody, isAnonymousGuestResponse, type GuestLoginInput } from './guest-utils'
 import { isScoreHiddenError, normalizeSubmitElapsed } from './remediation-utils'
 import type { FetchedQuestion, McqOption, StudentExam } from '../types'
+import type { NativeDeviceStatus } from './device-bridge'
 
 export type { GuestLoginInput } from './guest-utils'
 
@@ -128,6 +129,33 @@ export async function myExams(): Promise<MeExams> {
 export async function examDetail(examId: string): Promise<Record<string, unknown> | null> {
   const raw = await studentRequest<unknown>(`/student/exams/${examId}`, { scope: 'student' })
   return unwrapData<Record<string, unknown> | null>(raw)
+}
+
+export interface DeviceReadinessResult {
+  ready: boolean
+  checked_at?: string
+}
+
+/** Kirim status kesiapan perangkat dari jembatan native Android (boolean saja). */
+export async function reportDeviceReadiness(status: NativeDeviceStatus): Promise<DeviceReadinessResult> {
+  const raw = await studentRequest<unknown>('/student/device-readiness', {
+    method: 'POST',
+    scope: 'student',
+    body: {
+      app_version: status.app_version,
+      usage_access: status.usage_access,
+      dnd_access: status.dnd_access,
+      location_permission: status.location_permission,
+      gps_enabled: status.gps_enabled,
+      bluetooth_enabled: status.bluetooth_enabled,
+      auto_rotate_enabled: status.auto_rotate_enabled,
+      silent_or_vibrate: status.silent_or_vibrate,
+      root_detected: status.root_detected,
+      mock_location: status.mock_location,
+    },
+  })
+  const data = unwrapData<Partial<DeviceReadinessResult>>(raw) ?? {}
+  return { ready: data.ready === true, checked_at: typeof data.checked_at === 'string' ? data.checked_at : undefined }
 }
 
 /* ---------------------- normalisasi waktu server ---------------------- */

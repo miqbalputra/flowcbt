@@ -20,10 +20,10 @@ cleanupOutdatedCaches()
 // Navigasi aplikasi boleh memakai shell offline, tetapi URL API tidak boleh
 // jatuh ke index.html atau cache respons sensitif.
 registerRoute(new NavigationRoute(createHandlerBoundToURL('/index.html'), {
-  denylist: [/^\/api\//, /^\/api\/v1\//],
+  denylist: [/^\/api\//, /^\/api\/v1\//, /^\/downloads\//],
 }))
 registerRoute(
-  ({ url }: { url: URL }) => url.pathname.startsWith('/api/'),
+  ({ url }: { url: URL }) => url.pathname.startsWith('/api/') || url.pathname.startsWith('/downloads/'),
   new NetworkOnly(),
   'GET',
 )

@@ -17,16 +17,17 @@ import (
 )
 
 type examRulesView struct {
-	AntiCheatEnabled bool    `json:"anti_cheat_enabled"`
-	ToleranceSeconds int     `json:"tolerance_seconds"`
-	PenaltyPoints    float64 `json:"penalty_points"`
-	MaxPenalty       float64 `json:"max_penalty"`
-	FlagThreshold    int     `json:"flag_threshold"`
-	AutoSubmit       bool    `json:"auto_submit"`
-	CameraEnabled    bool    `json:"camera_enabled"`
-	CameraRequired   bool    `json:"camera_required"`
-	SnapshotMinS     int     `json:"snapshot_min_s"`
-	SnapshotMaxS     int     `json:"snapshot_max_s"`
+	AntiCheatEnabled  bool    `json:"anti_cheat_enabled"`
+	ToleranceSeconds  int     `json:"tolerance_seconds"`
+	PenaltyPoints     float64 `json:"penalty_points"`
+	MaxPenalty        float64 `json:"max_penalty"`
+	FlagThreshold     int     `json:"flag_threshold"`
+	AutoSubmit        bool    `json:"auto_submit"`
+	CameraEnabled     bool    `json:"camera_enabled"`
+	CameraRequired    bool    `json:"camera_required"`
+	SnapshotMinS      int     `json:"snapshot_min_s"`
+	SnapshotMaxS      int     `json:"snapshot_max_s"`
+	RequireAndroidApp bool    `json:"require_android_app"`
 }
 
 type studentExamView struct {
@@ -142,6 +143,7 @@ func (m *Module) studentExam(w http.ResponseWriter, r *http.Request) {
 				FlagThreshold: ac.FlagThreshold, AutoSubmit: ac.AutoSubmit,
 				CameraEnabled: ac.CameraEnabled, CameraRequired: ac.CameraMode == "wajib",
 				SnapshotMinS: ac.SnapshotMinS, SnapshotMaxS: ac.SnapshotMaxS,
+				RequireAndroidApp: ac.RequireAndroidApp,
 			},
 		}
 		if e.QuestionSetVersionID != "" {

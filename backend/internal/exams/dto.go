@@ -57,6 +57,9 @@ type AntiCheat struct {
 	CameraMode       string  `json:"camera_mode"`
 	SnapshotMinS     int     `json:"snapshot_min_s"`
 	SnapshotMaxS     int     `json:"snapshot_max_s"`
+	// RequireAndroidApp mewajibkan peserta mobile memakai APK FlowCBT dan
+	// laporan kesiapan perangkat yang valid sebelum start/resume attempt.
+	RequireAndroidApp bool `json:"require_android_app"`
 }
 
 // defaultAntiCheat nilai awal sesuai PRD FR-5.8 (bila body kosong).

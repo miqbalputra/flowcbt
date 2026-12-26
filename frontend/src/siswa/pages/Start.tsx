@@ -5,7 +5,8 @@ import { useEffect, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { getAttempt, getAnswers, putAnswer, saveAttempt } from '../db'
 import { getStudentAccountId } from '@/lib/api'
-import { examDetail, getServerAttempt, normalizeQuestions, startExam, toEpochMs } from '../lib/student-api'
+import { examDetail, getServerAttempt, normalizeQuestions, reportDeviceReadiness, startExam, toEpochMs } from '../lib/student-api'
+import { isMobileBrowser, isNativeAndroidApp, openNativeDeviceCheck, readNativeDeviceStatus } from '../lib/device-bridge'
 import { fmtDateTime, getProfile, lastExamToken } from '../lib/util'
 import { examErrorCode, examErrorMessage } from '../lib/exam-errors'
 import { preloadStudentMedia } from '../lib/student-media'
@@ -36,6 +37,7 @@ type RulesCfg = {
   auto_submit?: boolean
   camera_enabled?: boolean
   camera_required?: boolean
+  require_android_app?: boolean
 }
 
 export default function Start() {
@@ -52,6 +54,10 @@ export default function Start() {
   const [online, setOnline] = useState(() => typeof navigator === 'undefined' ? true : navigator.onLine)
   const [storageOk] = useState(() => typeof indexedDB !== 'undefined')
   const [fullscreenOk] = useState(() => typeof document !== 'undefined' && Boolean(document.fullscreenEnabled))
+  const [nativeApp] = useState(() => isNativeAndroidApp())
+  const [mobileBrowser] = useState(() => isMobileBrowser())
+  const [nativeReady, setNativeReady] = useState<boolean | null>(null)
+  const [nativeDeviceError, setNativeDeviceError] = useState('')
 
   useEffect(() => {
     const on = () => setOnline(true)
@@ -63,6 +69,40 @@ export default function Start() {
       window.removeEventListener('offline', off)
     }
   }, [])
+
+  useEffect(() => {
+    if (!nativeApp) return
+    let alive = true
+    const sync = async () => {
+      const status = readNativeDeviceStatus()
+      if (!status) {
+        if (alive) {
+          setNativeReady(false)
+          setNativeDeviceError('Status perangkat dari aplikasi Android tidak tersedia. Buka kembali aplikasi lalu periksa perangkat.')
+        }
+        return
+      }
+      try {
+        const res = await reportDeviceReadiness(status)
+        if (!alive) return
+        setNativeReady(res.ready)
+        setNativeDeviceError(res.ready
+          ? ''
+          : 'Status perangkat belum memenuhi syarat ujian. Periksa Usage Access, DND, Lokasi/GPS, dan status root.')
+      } catch (er) {
+        if (!alive) return
+        setNativeReady(false)
+        setNativeDeviceError(examErrorMessage(er, getProfile().isGuest))
+      }
+    }
+    void sync()
+    const onVisibility = () => { if (!document.hidden) void sync() }
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      alive = false
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [nativeApp])
 
   useEffect(() => {
     let alive = true
@@ -88,6 +128,10 @@ export default function Start() {
   const attemptsUsed = Number(detail?.attempts_used ?? 0)
   const maxAttempts = Number(detail?.max_attempts ?? 0)
   const detailBlocked = Boolean(detailError && ['NOT_OPEN', 'EXAM_CLOSED', 'NOT_ASSIGNED', 'FORBIDDEN'].includes(detailError.code))
+  const requireAndroidApp = Boolean(rules.require_android_app)
+  const mobileNeedsApp = requireAndroidApp && !nativeApp && mobileBrowser
+  const nativeChecking = requireAndroidApp && nativeApp && nativeReady === null && !nativeDeviceError
+  const nativeNeedsAttention = requireAndroidApp && nativeApp && nativeReady !== true
 
   const tokenOk = token.trim().length >= 4
 
@@ -104,6 +148,34 @@ export default function Start() {
     if (cameraRequired && cameraOn && !camOk) {
       setErr('Kamera wajib diizinkan untuk ujian ini. Centang persetujuan kamera terlebih dahulu.')
       return
+    }
+    if (mobileNeedsApp) {
+      setErr(examErrorMessage({ code: 'ANDROID_APP_REQUIRED' }, getProfile().isGuest))
+      return
+    }
+    if (requireAndroidApp && nativeApp) {
+      const status = readNativeDeviceStatus()
+      if (!status) {
+        setNativeDeviceError('Status perangkat tidak tersedia. Periksa ulang perangkat di aplikasi Android.')
+        setErr(examErrorMessage({ code: 'DEVICE_NOT_READY' }, getProfile().isGuest))
+        return
+      }
+      try {
+        const readiness = await reportDeviceReadiness(status)
+        setNativeReady(readiness.ready)
+        if (!readiness.ready) {
+          setNativeDeviceError('Status perangkat belum memenuhi syarat ujian. Periksa Usage Access, DND, Lokasi/GPS, dan status root.')
+          setErr(examErrorMessage({ code: 'DEVICE_NOT_READY' }, getProfile().isGuest))
+          return
+        }
+        setNativeDeviceError('')
+      } catch (er) {
+        setNativeReady(false)
+        const message = examErrorMessage(er, getProfile().isGuest)
+        setNativeDeviceError(message)
+        setErr(message)
+        return
+      }
     }
     setBusy(true)
     setErr('')
@@ -203,6 +275,35 @@ export default function Start() {
         </div>
       )}
 
+      {mobileNeedsApp && (
+        <div role="alert" className="mb-4 rounded-md border border-warn-line bg-warn-soft p-3 text-[13px] leading-relaxed text-warn">
+          <b>Ujian ini wajib menggunakan aplikasi Android FlowCBT di ponsel.</b> Browser mobile tidak dapat
+          memulai ujian ini. Pasang aplikasi terlebih dahulu lalu masuk kembali dari aplikasi.
+          <div className="mt-2">
+            <Link to="/download/android" className="btn-primary btn-sm">Unduh aplikasi Android</Link>
+          </div>
+        </div>
+      )}
+      {nativeNeedsAttention && !nativeChecking && (
+        <div role="alert" className="mb-4 rounded-md border border-warn-line bg-warn-soft p-3 text-[13px] leading-relaxed text-warn">
+          <b>Status perangkat belum siap.</b> {nativeDeviceError || 'Lengkapi pemeriksaan perangkat di aplikasi Android FlowCBT.'}
+          <div className="mt-2">
+            <button
+              type="button"
+              className="btn-primary btn-sm"
+              onClick={() => { if (!openNativeDeviceCheck()) window.location.reload() }}
+            >
+              Periksa Perangkat
+            </button>
+          </div>
+        </div>
+      )}
+      {nativeChecking && (
+        <div role="status" className="mb-4 rounded-md border border-border bg-canvas p-3 text-[13px] text-muted">
+          Memeriksa status perangkat Android…
+        </div>
+      )}
+
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.05fr)]">
         {/* ---------------- identitas ujian ---------------- */}
         <div className="space-y-4">
@@ -263,6 +364,23 @@ export default function Start() {
                   {fullscreenOk ? 'Didukung' : 'Tidak tersedia'}
                 </span>
               </li>
+              {nativeApp && (
+                <li className="flex items-start justify-between gap-3">
+                  <span className="inline-flex items-center gap-2 text-muted">
+                    <IconShield size={15} className="text-success" aria-hidden />
+                    Aplikasi Android FlowCBT
+                  </span>
+                  <span className="text-right font-semibold text-success">Aktif</span>
+                </li>
+              )}
+              {requireAndroidApp && nativeApp && (
+                <li className="flex items-start justify-between gap-3">
+                  <span className="text-muted">Kesiapan perangkat</span>
+                  <span className={`text-right font-semibold ${nativeReady ? 'text-success' : nativeChecking ? 'text-muted' : 'text-danger'}`}>
+                    {nativeReady ? 'Siap' : nativeChecking ? 'Memeriksa…' : 'Belum siap'}
+                  </span>
+                </li>
+              )}
             </ul>
             {(!online || !storageOk) && (
               <p role="status" className="mt-2.5 rounded border border-warn-line bg-warn-soft p-2 text-[12px] leading-relaxed text-warn">
@@ -335,6 +453,7 @@ export default function Start() {
                 {rules.anti_cheat_enabled === false ? 'Tanpa deteksi keluar' : 'Anti-curat aktif'}
               </span>
               {rules.camera_enabled && <span className="badge border border-border bg-canvas text-muted">Kamera berkala</span>}
+              {rules.require_android_app && <span className="badge border border-border bg-canvas text-muted">Wajib aplikasi Android</span>}
             </div>
             <ul className="space-y-1.5">
               {ruleItems(rules).map((r, i) => (
@@ -392,7 +511,7 @@ export default function Start() {
               <button
                 type="button"
                 className="btn btn-primary btn-block btn-lg"
-                disabled={busy || detailBlocked || !agree || !tokenOk || (cameraRequired && cameraOn && !camOk) || !online || !storageOk}
+                disabled={busy || detailBlocked || !agree || !tokenOk || (cameraRequired && cameraOn && !camOk) || !online || !storageOk || mobileNeedsApp || nativeNeedsAttention}
                 onClick={submit}
                 aria-describedby="start-explain"
               >
@@ -406,6 +525,8 @@ export default function Start() {
                 {agree && !tokenOk && ' Masukkan token ujian terlebih dahulu.'}
                 {agree && tokenOk && !online && ' Sambungkan internet untuk memulai.'}
                 {agree && tokenOk && online && cameraRequired && cameraOn && !camOk && ' Persetujuan kamera wajib dicentang.'}
+                {mobileNeedsApp && ' Ujian ini wajib dibuka melalui aplikasi Android FlowCBT.'}
+                {nativeNeedsAttention && ' Selesaikan pemeriksaan perangkat di aplikasi Android terlebih dahulu.'}
               </p>
               <Link to="/s/exams" className="btn-ghost btn-block">Batal, kembali ke daftar</Link>
             </div>
@@ -425,6 +546,12 @@ function ruleItems(rules: RulesCfg): { text: string; forbidden: boolean }[] {
   const items: { text: string; forbidden: boolean }[] = [
     { text: 'Kerjakan sendiri. Bertanya atau bekerja sama dengan peserta lain tidak diperbolehkan.', forbidden: true },
   ]
+  if (rules.require_android_app) {
+    items.push({
+      text: 'Di ponsel, ujian wajib dibuka melalui aplikasi Android FlowCBT dengan Status Perangkat yang siap.',
+      forbidden: false,
+    })
+  }
   if (rules.anti_cheat_enabled !== false) {
     const tol = Number(rules.tolerance_seconds ?? 3)
     const penalty = Number(rules.penalty_points ?? 5)

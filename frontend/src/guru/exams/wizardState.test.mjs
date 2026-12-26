@@ -51,6 +51,7 @@ test('payload wizard memakai kontrak backend dan tidak mengirim field lama yang 
     close_policy: 'hard_close',
     login_mode: 'guest',
     anti_cheat_camera: true,
+    anti_cheat_require_android_app: true,
   }
   const payload = examPayload(form)
   assert.equal(payload.open_at, '2026-11-22T11:00:00.000Z')
@@ -63,6 +64,7 @@ test('payload wizard memakai kontrak backend dan tidak mengirim field lama yang 
   assert.equal(payload.anti_cheat.enabled, true)
   assert.equal(payload.anti_cheat.camera_enabled, true)
   assert.equal(payload.anti_cheat.camera_mode, 'strict')
+  assert.equal(payload.anti_cheat.require_android_app, true)
   for (const oldKey of ['close_policy', 'show_score', 'kkm_score', 'anti_cheat_enabled', 'anti_cheat_camera']) {
     assert.equal(Object.hasOwn(payload, oldKey), false, oldKey)
   }

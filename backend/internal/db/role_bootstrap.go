@@ -303,6 +303,7 @@ var appTablePrivileges = map[string]string{
 	"exam_create_idempotency":    "SELECT, INSERT, UPDATE",
 	"student_import_idempotency": "SELECT, INSERT, UPDATE",
 	"telemetry_events":           "SELECT, INSERT",
+	"student_device_checks":      "SELECT, INSERT",
 }
 
 var appSequenceTables = []string{

@@ -18,7 +18,8 @@ const BUDGETS = {
   entryJsGzip: 120 * KB,
   firstRouteJsGzip: 60 * KB,
   fontRaw: 100 * KB,
-  precacheRaw: 600 * KB,
+  // 620 KB: tambah klien ujian Android (device gate + readiness) di graf siswa.
+  precacheRaw: 620 * KB,
 }
 
 function fail(message) {

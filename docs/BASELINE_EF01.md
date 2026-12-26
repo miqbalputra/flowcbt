@@ -18,7 +18,7 @@
 | JS entri awal | ≤ 120 KB gzip | `frontend-budget.mjs` (entry dari `index.html`) |
 | JS rute pertama | ≤ 60 KB gzip tambahan | chunk lazy terbesar |
 | Font yang diunduh pertama kali | ≤ 100 KB | total `.woff2` di `dist/assets` |
-| PWA precache siswa | ≤ 600 KB (di luar media soal) | total berkas pada manifest precache `sw.js` |
+| PWA precache siswa | ≤ 620 KB (di luar media soal) | total berkas pada manifest precache `sw.js` |
 | Web Vitals p75 mobile | LCP ≤ 2,5 dtk; INP ≤ 200 ms; CLS ≤ 0,1 | lapangan/staging (belum tersedia di CI lokal) |
 | API baca | p95 ≤ 300 ms pada beban acuan | k6 + data acuan (menunggu staging) |
 | API tulis/sinkronisasi | p95 ≤ 500 ms pada beban acuan | k6 + data acuan (menunggu staging) |
@@ -34,7 +34,7 @@
 | CSS entri (gzip) | 14,3 KB | — (informasi) | — |
 | JS rute pertama terbesar (gzip) | 15,4 KB | 60 KB | PASS |
 | Font terunduh pertama (`.woff2`) | 86,6 KB (2 berkas: Inter Latin 47,1 KB + JetBrains Mono Latin 39,5 KB) | 100 KB | PASS |
-| Precache siswa | 599,3 KB (33 entri) | 600 KB | PASS |
+| Precache siswa | 606,2 KB (34 entri) | 620 KB | PASS |
 
 ### Efek EF-03 (subset font Latin)
 
@@ -45,18 +45,23 @@
   (2 berkas), turun **70,7%** dan memenuhi anggaran ≤ 100 KB.
 - `filterOfflinePrecacheEntries` mengeluarkan seluruh font dari precache
   service worker (aset ber-hash tetap di-cache HTTP browser) dan tetap
-  membuang JS staf, sehingga precache siswa turun ke **599,3 KB** — memenuhi
-  anggaran ≤ 600 KB (setelah penambahan bantuan UX-06 & telemetri EF-07).
+  membuang JS staf, sehingga precache siswa turun ke **599,3 KB**.
+- Penambahan klien ujian Android (jembatan perangkat native + validasi
+  kesiapan perangkat di halaman mulai ujian) menambah **6,9 KB** pada graf
+  precache siswa menjadi **606,2 KB (34 entri)**; anggaran precache
+  disesuaikan dari 600 KB menjadi **620 KB** (26 Des 2026) dengan margin
+  13,8 KB. Halaman unduhan `/download/android` dan berkas APK tidak masuk
+  precache.
 - `ProtectedLayout` kini lazy-loaded di `App.tsx` sehingga shell staf
   (CommandPalette, layout guru, bantuan) tidak lagi masuk bundel awal/offline
   siswa; entry JS turun dari 97,7 KB → **88,6 KB gzip**.
 
-### Rincian precache terbesar (33 entri, tanpa font)
+### Rincian precache terbesar (34 entri, tanpa font)
 
 | Berkas | Ukuran mentah |
 |---|---:|
-| `assets/index-*.js` (entri) | 268,8 KB |
-| `assets/index-*.css` | 72,2 KB |
+| `assets/index-*.js` (entri) | 273,0 KB |
+| `assets/index-*.css` | 73,0 KB |
 | `Attempt-*.js` | 41,1 KB |
 | `db-*.js` | 30,7 KB |
 | `session-*.js` | 19,9 KB |

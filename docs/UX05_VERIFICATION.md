@@ -11,10 +11,10 @@
 
 | Cakupan | Jumlah cek | axe serious/critical | Target < 24 px | Overflow 360 px |
 |---|---:|---:|---:|---:|
-| Rute publik: `/login`, `/register`, `/forgot-password`, `/reset-password`, `/help`, `/help?guide=persiapan-hari-ujian`, `/help?guide=panduan-siswa`, `/s/login`, `/s/login?jalur=akun` (light+dark × 1440/360) | 36 | 0 | 0 | 0 |
+| Rute publik: `/login`, `/register`, `/forgot-password`, `/reset-password`, `/help`, `/help?guide=persiapan-hari-ujian`, `/help?guide=panduan-siswa`, `/download/android`, `/s/login`, `/s/login?jalur=akun` (light+dark × 1440/360) | 40 | 0 | 0 | 0 |
 | Rute guru terautentikasi: `/dashboard`, `/students`, `/classes`, `/question-sets`, `/question-sets/:id/edit`, `/exams`, `/exams/new`, `/exams/:id`, `/exams/:id/grading`, `/exams/:id/cards`, `/reports`, `/reports/live`, `/reports/history`, `/reports/exams/:id`, `/cheating`, `/billing`, `/settings`, `/help` (light+dark × 1440/360) | 72 | 0 | 0 | 0 |
 | Rute siswa terautentikasi yang tersedia: `/s/exams`, `/s/history` (light+dark × 1440/360) | 8 | 0 | 0 | 0 |
-| **Total** | **116** | **0** | **0** | **0** |
+| **Total** | **120** | **0** | **0** | **0** |
 
 Catatan: audit siswa terautentikasi tidak membuka attempt baru karena data demo tidak
 memiliki ujian aktif saat audit (`openCount: 0`); alur runner siswa sudah tercakup

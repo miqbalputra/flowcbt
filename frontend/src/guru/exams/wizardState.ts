@@ -26,6 +26,7 @@ export type ExamForm = {
   anti_cheat_flag_threshold: number
   anti_cheat_auto_submit: boolean
   anti_cheat_camera: boolean
+  anti_cheat_require_android_app: boolean
 }
 
 export const DEFAULT_EXAM_FORM: ExamForm = {
@@ -36,7 +37,7 @@ export const DEFAULT_EXAM_FORM: ExamForm = {
   shuffle_options: false, free_navigation: true, require_all_answered: false, kkm_score: 70,
   anti_cheat_enabled: true, anti_cheat_tolerance_seconds: 3, anti_cheat_penalty_points: 5,
   anti_cheat_max_penalty: 30, anti_cheat_flag_threshold: 3,
-  anti_cheat_auto_submit: false, anti_cheat_camera: false,
+  anti_cheat_auto_submit: false, anti_cheat_camera: false, anti_cheat_require_android_app: false,
 }
 
 export type QuestionSetChoice = Record<string, any>
@@ -211,6 +212,7 @@ export function normalizeExamForm(value: unknown): ExamForm {
     anti_cheat_flag_threshold: number(input.anti_cheat_flag_threshold, defaults.anti_cheat_flag_threshold),
     anti_cheat_auto_submit: bool(input.anti_cheat_auto_submit, defaults.anti_cheat_auto_submit),
     anti_cheat_camera: bool(input.anti_cheat_camera, defaults.anti_cheat_camera),
+    anti_cheat_require_android_app: bool(input.anti_cheat_require_android_app, defaults.anti_cheat_require_android_app),
   }
 }
 
@@ -353,6 +355,7 @@ export function examPayload(form: ExamForm): Record<string, unknown> {
       auto_submit_at: form.anti_cheat_flag_threshold,
       camera_enabled: form.anti_cheat_camera,
       camera_mode: form.anti_cheat_camera ? 'strict' : 'notify',
+      require_android_app: form.anti_cheat_require_android_app,
       snapshot_min_s: 30,
       snapshot_max_s: 90,
     },

@@ -10,7 +10,7 @@ import {
 const publicRoutes = [
   '/login', '/register', '/forgot-password', '/reset-password',
   '/help', '/help?guide=persiapan-hari-ujian', '/help?guide=panduan-siswa',
-  '/s/login', '/s/login?jalur=akun',
+  '/download/android', '/s/login', '/s/login?jalur=akun',
 ]
 
 async function scanPage(page, tag) {

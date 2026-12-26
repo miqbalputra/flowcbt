@@ -24,6 +24,7 @@ export interface AntiCheatCfg {
   tolerance_seconds?: number
   warn_threshold?: number
   auto_submit_at?: number
+  require_android_app?: boolean
 }
 
 /** Paket soal (respons POST start) — bentuk fleksibel, wave-2 backend. */

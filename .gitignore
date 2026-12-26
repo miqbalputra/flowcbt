@@ -58,3 +58,10 @@ web/e2e/test-results/
 
 # Ikon PWA web/ digenerate via web/scripts/make-icons.sh
 web/apps/*/public/icon-*.png
+
+# Android build output & APK lokal
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+frontend/public/downloads/*.apk

@@ -935,6 +935,16 @@ export default function ExamWizard() {
                     />
                     <span className="text-sm">Kamera (default off)</span>
                   </label>
+                  <label className="choice !items-center sm:col-span-2" data-active={form.anti_cheat_require_android_app ? 'true' : 'false'}>
+                    <input
+                      type="checkbox"
+                      checked={form.anti_cheat_require_android_app}
+                      onChange={e => set('anti_cheat_require_android_app', e.target.checked)}
+                    />
+                    <span className="text-sm">
+                      Wajib aplikasi Android FlowCBT di ponsel (blokir browser mobile; default off)
+                    </span>
+                  </label>
                 </div>
               </>
             )}

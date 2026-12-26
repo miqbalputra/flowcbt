@@ -33,6 +33,7 @@ const Billing = lazy(() => import('./guru/billing'))
 const Settings = lazy(() => import('./guru/settings'))
 const TelemetryPage = lazy(() => import('./guru/telemetry'))
 const HelpCenter = lazy(() => import('./pages/HelpCenter'))
+const AndroidDownload = lazy(() => import('./pages/AndroidDownload'))
 const SiswaRoutes = lazy(() => import('./siswa/SiswaRoutes'))
 
 function RouteFallback() {
@@ -86,6 +87,7 @@ const TITLE_RULES: Array<[RegExp, string]> = [
   [/^\/settings/, 'Pengaturan'],
   [/^\/telemetry/, 'Telemetri'],
   [/^\/help/, 'Pusat Bantuan'],
+  [/^\/download\/android/, 'Unduh Aplikasi Android'],
 ]
 
 function titleForPath(pathname: string, search = ''): string {
@@ -155,6 +157,7 @@ export default function App() {
         <Route path="/forgot-password" element={page(Forgot)} />
         <Route path="/reset-password" element={page(Reset)} />
         <Route path="/help" element={page(HelpCenter)} />
+        <Route path="/download/android" element={page(AndroidDownload)} />
 
         <Route element={<Suspense fallback={<RouteFallback />}><ProtectedLayout /></Suspense>}>
           <Route path="/dashboard" element={page(Dashboard)} />

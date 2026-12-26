@@ -3,6 +3,7 @@
 import type { ReactNode } from 'react'
 import { LogoMark, IconClock, IconExam, IconInfo, IconShield, IconStudents } from '@/components/icons'
 import { ThemeToggle } from '@/components/ThemeToggle'
+import { isMobileBrowser } from '@/siswa/lib/device-bridge'
 
 const FEATURES = [
   'Tanpa instal',
@@ -156,6 +157,16 @@ export function AuthPortal({
               <h2 className="text-[26px] font-bold leading-tight tracking-tight sm:text-[28px]">{title}</h2>
               {subtitle && <p className="mt-1.5 text-[14px] leading-relaxed text-muted">{subtitle}</p>}
             </div>
+
+            {isMobileBrowser() && (
+              <div className="mt-5 rounded-md border border-primary-line bg-primary-soft p-3 text-[12px] leading-relaxed">
+                <b className="text-primary">Ujian di ponsel?</b> Beberapa ujian wajib dibuka melalui
+                aplikasi Android FlowCBT.{' '}
+                <a className="font-semibold text-primary underline" href="/download/android">
+                  Unduh aplikasi Android
+                </a>
+              </div>
+            )}
 
             <div className="mt-6 animate-rise rise-2">{children}</div>
 

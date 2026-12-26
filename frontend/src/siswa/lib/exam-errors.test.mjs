@@ -20,3 +20,9 @@ test('login-mode and token errors remain clear', () => {
   assert.match(examErrorMessage({ code: 'ACCOUNT_LOGIN_REQUIRED' }), /Akun sekolah/)
   assert.match(examErrorMessage({ code: 'TOKEN_INVALID' }), /Token ujian/)
 })
+
+test('android app requirement errors are actionable', () => {
+  assert.match(examErrorMessage({ code: 'ANDROID_APP_REQUIRED' }), /aplikasi Android FlowCBT/)
+  assert.match(examErrorMessage({ code: 'ANDROID_APP_REQUIRED' }), /halaman unduhan/)
+  assert.match(examErrorMessage({ code: 'DEVICE_NOT_READY' }), /Status Perangkat/)
+})
