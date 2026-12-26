@@ -1,7 +1,8 @@
 // Dashboard guru/admin (FR-2.1..2.3, M10) — ringkasan operasional harian.
 // Sumber data: GET /dashboard (exams_running, exams_scheduled, students_count,
 // last_exam_avg, quota) + GET /reports/live untuk daftar ujian berjalan.
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
+import { trackEvent } from '@/lib/telemetry'
 import { useQuery } from '@tanstack/react-query'
 import { Link, useNavigate } from 'react-router-dom'
 import { api } from '@/lib/api'
@@ -49,6 +50,9 @@ export default function Dashboard() {
   const [guideDismissed, setGuideDismissed] = useState(() => {
     try { return localStorage.getItem(GUIDE_DISMISS_KEY) === '1' } catch { return false }
   })
+  useEffect(() => {
+    trackEvent('funnel.dashboard_view', { props: { page: '/dashboard' } })
+  }, [])
 
   const d = dash.data ? asDict(dash.data) : {}
   const quota = d.quota ? asDict(d.quota) : {}

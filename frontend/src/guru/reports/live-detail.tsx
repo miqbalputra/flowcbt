@@ -1,9 +1,11 @@
-// Pantauan live per ujian (FR-9.2..9.5) — polling 10 detik via TanStack Query refetchInterval.
-import { useState } from 'react'
+// Pantauan live per ujian (FR-9.2..9.5) — Ruang Kendali Ujian: perhatian di atas,
+// baris ringkas yang dapat dibuka, filter yang dipertahankan di URL.
+import { Fragment, useEffect, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { Link, useParams } from 'react-router-dom'
+import { Link, useParams, useSearchParams } from 'react-router-dom'
 import { api } from '@/lib/api'
-import { useLiveStream, type LiveStreamStatus } from '@/lib/useLiveStream'
+import { useLiveStream } from '@/lib/useLiveStream'
+import { LiveStatusBadge } from '@/components/LiveStatusBadge'
 import { send } from '../rpc'
 import { toast } from '@/components/toast'
 import { ConfirmDialog, Modal } from '@/components/modal'
@@ -11,10 +13,14 @@ import {
   Callout, EmptyState, ErrorBox, PageHeader, Panel, ProgressBar, SearchBox,
   SkeletonRows, StatCard, TableToolbar,
 } from '../ui'
-import { asDict, asList, attemptStatus, errMessage, unwrap } from '../types'
+import { asDict, asList, attemptStatus, errMessage, fmtDateTime, fmtDuration, unwrap } from '../types'
 import {
-  IconChart2, IconCheck, IconClock, IconHistory, IconLeft, IconRefresh, IconShield,
-  IconStudents, IconWifi, IconWifiOff,
+  attentionReasons, buildAttentionList, filterLiveStudents, isStudentFlagged,
+  isStudentOnline as isOnline, liveStudentKey, progressPercent, type LiveStatusFilter,
+} from './liveControl'
+import {
+  IconChart2, IconCheck, IconChevronDown, IconChevronUp, IconClock, IconHistory,
+  IconLeft, IconRefresh, IconShield, IconStudents, IconWifi, IconWifiOff,
 } from '@/components/icons'
 
 /** warna garis badge mengikuti tone teks dari attemptStatus() */
@@ -26,35 +32,6 @@ function softLine(cls: string): string {
   return 'border-border'
 }
 
-function isOnline(s: Record<string, any>): boolean {
-  return Boolean(s.online ?? String(s.connection ?? 'online') === 'online')
-}
-
-/** Indikator sumber data live: SSE, sedang menyegarkan, atau fallback polling. */
-function LivePill({ status, fetching }: { status: LiveStreamStatus; fetching: boolean }) {
-  if (status === 'live') {
-    return (
-      <span className="badge border border-success-line bg-success-soft text-success">
-        <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-current" />
-        Real-time
-      </span>
-    )
-  }
-  if (fetching) {
-    return (
-      <span className="badge border border-primary-line bg-primary-soft text-primary">
-        <IconRefresh size={11} /> Menyegarkan…
-      </span>
-    )
-  }
-  return (
-    <span className="badge border border-border bg-canvas text-muted">
-      <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-current" />
-      Polling 10 dtk
-    </span>
-  )
-}
-
 /* ---------------------------------------------------------------------------
  * Grafik progres peserta — histogram distribusi + batang status + per kelas.
  * Tanpa pustaka eksternal: cukup div + CSS agar tetap responsif & tajam.
@@ -62,10 +39,7 @@ function LivePill({ status, fetching }: { status: LiveStreamStatus; fetching: bo
 
 /** Persen progres satu peserta (0 bila total soal belum diketahui). */
 function progressPct(s: Record<string, any>): number {
-  const total = Number(s.total ?? 0)
-  const answered = Number(s.answered ?? 0)
-  if (total <= 0 || answered <= 0) return 0
-  return Math.min(100, Math.round((answered / total) * 100))
+  return progressPercent(s)
 }
 
 const PROGRESS_BUCKETS: { label: string; from: number; to: number; color: string }[] = [
@@ -184,13 +158,44 @@ function ClassProgress({ students }: { students: Record<string, any>[] }) {
 export default function ReportLiveExam() {
   const { examId } = useParams()
   const qc = useQueryClient()
+  const [searchParams, setSearchParams] = useSearchParams()
   const [busy, setBusy] = useState(false)
-  const [search, setSearch] = useState('')
-  const [classId, setClassId] = useState('')
+  const [search, setSearch] = useState(() => searchParams.get('q') ?? '')
+  const [classId, setClassId] = useState(() => searchParams.get('class_id') ?? '')
+  const [statusFilter, setStatusFilter] = useState<LiveStatusFilter>(
+    () => (searchParams.get('status') as LiveStatusFilter) || '',
+  )
+  const [expandedKey, setExpandedKey] = useState<string | null>(null)
+  const [rowFeedback, setRowFeedback] = useState<Record<string, { tone: 'success' | 'warn'; text: string }>>({})
+  const [now, setNow] = useState(() => Date.now())
   const [extending, setExtending] = useState<Record<string, any> | null>(null)
   const [extraMinutes, setExtraMinutes] = useState(5)
   const [resetting, setResetting] = useState<Record<string, any> | null>(null)
   const [forcing, setForcing] = useState<Record<string, any> | null>(null)
+
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [])
+
+  function updateFilter(key: 'q' | 'class_id' | 'status', value: string) {
+    if (key === 'q') setSearch(value)
+    else if (key === 'class_id') setClassId(value)
+    else setStatusFilter(value as LiveStatusFilter)
+    setSearchParams(prev => {
+      const next = new URLSearchParams(prev)
+      if (value) next.set(key, value)
+      else next.delete(key)
+      return next
+    }, { replace: true })
+  }
+
+  function openStudentRow(key: string) {
+    setExpandedKey(key)
+    window.setTimeout(() => {
+      document.getElementById(`live-row-${key}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    }, 50)
+  }
 
   // Real-time via SSE (FR-9.3): snapshot → perbarui cache; filter ikut stream.
   const liveStatus = useLiveStream(
@@ -232,14 +237,29 @@ export default function ReportLiveExam() {
     return [...seen.entries()]
   })()
 
-  const students = allStudents.filter(s =>
-    (!classId || String(s.class_id ?? '') === classId) &&
-    (!search || String(s.name ?? '').toLowerCase().includes(search.toLowerCase())))
+  const attentionKeysAll = new Set(
+    buildAttentionList(allStudents, { nowMs: now, openAt: exam.open_at }).map(item => item.key),
+  )
+  const students = filterLiveStudents(allStudents, {
+    classId, search, status: statusFilter, attentionKeys: attentionKeysAll,
+  })
+  const attentionItems = buildAttentionList(students, { nowMs: now, openAt: exam.open_at })
 
   function refresh() {
     void qc.invalidateQueries({ queryKey: ['reports', 'live', examId] })
     void qc.invalidateQueries({ queryKey: ['exams'] })
     void qc.invalidateQueries({ queryKey: ['dashboard'] })
+  }
+
+  function feedbackKey(row: Record<string, any> | null): string {
+    if (!row) return ''
+    return String(row.student_id ?? liveStudentKey(row))
+  }
+
+  function markRowFeedback(row: Record<string, any> | null, tone: 'success' | 'warn', text: string) {
+    const key = feedbackKey(row)
+    if (!key) return
+    setRowFeedback(prev => ({ ...prev, [key]: { tone, text } }))
   }
 
   async function extendTime() {
@@ -249,14 +269,18 @@ export default function ReportLiveExam() {
       return
     }
     if (!(extraMinutes > 0)) { toast('Isi durasi tambahan (menit)', 'error'); return }
+    const target = extending
     setBusy(true)
     try {
-      await send(`/exams/${exam.id}/participants/${extending.student_id}/extend-time`, { seconds: extraMinutes * 60 }, 'POST')
-      toast(`+${extraMinutes} menit untuk ${String(extending.name ?? 'siswa')}`, 'success')
+      await send(`/exams/${exam.id}/participants/${target.student_id}/extend-time`, { seconds: extraMinutes * 60 }, 'POST')
+      const text = `+${extraMinutes} menit ditambahkan untuk ${String(target.name ?? 'siswa')}`
+      toast(text, 'success')
+      markRowFeedback(target, 'success', text)
       setExtending(null)
       refresh()
     } catch (err) {
       toast(errMessage(err), 'error')
+      markRowFeedback(target, 'warn', `Gagal menambah waktu: ${errMessage(err)}`)
     } finally {
       setBusy(false)
     }
@@ -264,14 +288,18 @@ export default function ReportLiveExam() {
 
   async function resetAttempt() {
     if (!resetting?.attempt_id) return
+    const target = resetting
     setBusy(true)
     try {
-      await api(`/exams/${exam.id}/participants/${resetting.student_id}/reset-attempt`, { method: 'POST' })
-      toast(`Percobaan ${String(resetting.name ?? '')} direset — siswa bisa mengerjakan ulang`, 'success')
+      await api(`/exams/${exam.id}/participants/${target.student_id}/reset-attempt`, { method: 'POST' })
+      const text = `Percobaan ${String(target.name ?? '')} direset — siswa bisa mengerjakan ulang`
+      toast(text, 'success')
+      markRowFeedback(target, 'success', text)
       setResetting(null)
       refresh()
     } catch (err) {
       toast(errMessage(err), 'error')
+      markRowFeedback(target, 'warn', `Gagal reset percobaan: ${errMessage(err)}`)
     } finally {
       setBusy(false)
     }
@@ -283,14 +311,18 @@ export default function ReportLiveExam() {
       toast('Hanya percobaan yang sedang berjalan dapat dipaksa selesai', 'error')
       return
     }
+    const target = forcing
     setBusy(true)
     try {
-      await api(`/exams/${exam.id}/participants/${forcing.student_id}/force-submit`, { method: 'POST' })
-      toast(`${String(forcing.name ?? '')} dipaksa selesai`, 'success')
+      await api(`/exams/${exam.id}/participants/${target.student_id}/force-submit`, { method: 'POST' })
+      const text = `${String(target.name ?? '')} dipaksa selesai — jawaban dikumpulkan sekarang`
+      toast(text, 'success')
+      markRowFeedback(target, 'success', text)
       setForcing(null)
       refresh()
     } catch (err) {
       toast(errMessage(err), 'error')
+      markRowFeedback(target, 'warn', `Gagal memaksa selesai: ${errMessage(err)}`)
     } finally {
       setBusy(false)
     }
@@ -307,13 +339,23 @@ export default function ReportLiveExam() {
   // indikator turunan dari baris peserta yang tampil (tanpa query tambahan)
   const onlineCount = students.filter(isOnline).length
   const violationTotal = students.reduce((acc, s) => acc + Number(s.violations ?? 0), 0)
-  const reportedCount = students.filter(s => String(s.cheating ?? 'none') !== 'none').length
+  const reportedCount = students.filter(s => isStudentFlagged(s)).length
+  const closeMs = Date.parse(String(exam.close_at ?? ''))
+  const examRemaining = Number.isFinite(closeMs) ? Math.max(0, Math.floor((closeMs - now) / 1000)) : 0
+  const openMs = Date.parse(String(exam.open_at ?? ''))
+  const examStatusLabel = !Number.isFinite(closeMs)
+    ? 'Sedang berjalan'
+    : now > closeMs
+      ? 'Waktu ujian berakhir'
+      : Number.isFinite(openMs) && now < openMs
+        ? 'Belum dibuka'
+        : 'Sedang berjalan'
 
   if (live.isError) {
     return (
       <div className="space-y-4">
         <PageHeader
-          eyebrow="Pantauan Real-time"
+          eyebrow="Ruang Kendali Ujian"
           title="Pantauan Live"
           icon={<IconChart2 size={18} />}
           action={<Link className="btn-ghost btn-sm" to="/reports/live"><IconLeft size={14} /> Semua live</Link>}
@@ -328,17 +370,35 @@ export default function ReportLiveExam() {
   return (
     <div className="space-y-4">
       <PageHeader
-        eyebrow="Pantauan Real-time"
+        eyebrow="Ruang Kendali Ujian"
         title={String(exam.name ?? 'Pantauan Live')}
         desc={String(exam.subject_name ?? '')}
         icon={<IconChart2 size={18} />}
         action={
-          <>
-            <LivePill status={liveStatus} fetching={live.isFetching} />
-            <Link className="btn-ghost btn-sm" to="/reports/live"><IconLeft size={14} /> Semua live</Link>
-          </>
+          <Link className="btn-ghost btn-sm" to="/reports/live"><IconLeft size={14} /> Semua live</Link>
         }
       />
+
+      {/* status ujian, sisa waktu, jumlah peserta, dan koneksi data */}
+      <section
+        className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-lg border border-border bg-surface px-3 py-2.5 text-xs"
+        aria-label="Status ruang kendali ujian"
+      >
+        <span className="inline-flex items-center gap-1.5 font-semibold text-text">
+          <span aria-hidden className={`h-2 w-2 rounded-full ${examStatusLabel === 'Sedang berjalan' ? 'bg-success' : 'bg-warn'}`} />
+          {examStatusLabel}
+        </span>
+        <span className="text-muted">
+          Sisa waktu ujian: <b className="mono text-text">{examRemaining > 0 ? fmtDuration(examRemaining) : '—'}</b>
+        </span>
+        <span className="text-muted">
+          Mengerjakan <b className="mono text-text">{working}</b> · Selesai <b className="mono text-text">{done}</b> · Belum mulai <b className="mono text-text">{notStarted}</b>
+        </span>
+        <span className="ml-auto inline-flex items-center gap-2">
+          {live.isFetching && <span className="text-muted">Menyegarkan…</span>}
+          <LiveStatusBadge status={liveStatus} />
+        </span>
+      </section>
 
       <div className="grid grid-cols-2 gap-2.5 sm:gap-3 lg:grid-cols-4">
         <StatCard label="Mengerjakan" value={stat(working)} hint="percobaan aktif" tone="primary" icon={<IconClock size={14} />} />
@@ -449,6 +509,56 @@ export default function ReportLiveExam() {
         </Panel>
       </div>
 
+      {/* Perlu perhatian — diurutkan berdasarkan dampak, klik untuk membuka baris */}
+      {ready && attentionItems.length > 0 && (
+        <Panel
+          title={`Perlu perhatian (${attentionItems.length})`}
+          icon={<IconShield size={15} />}
+          bodyClassName="space-y-2"
+        >
+          <p className="hint">
+            Peserta yang terputus, melanggar tata tertib, belum mulai, atau nilainya belum lengkap. Diurutkan berdasarkan dampak.
+          </p>
+          <ul className="space-y-1.5">
+            {attentionItems.slice(0, 8).map(item => {
+              const s = item.student
+              return (
+                <li key={item.key}>
+                  <button
+                    type="button"
+                    className="flex w-full items-center justify-between gap-2 rounded-md border border-border bg-surface px-2.5 py-2 text-left transition-colors hover:border-primary hover:bg-primary-soft/30"
+                    onClick={() => openStudentRow(item.key)}
+                  >
+                    <span className="min-w-0">
+                      <span className="block truncate text-[13px] font-semibold">
+                        {String(s.name ?? '—')}
+                        {s.class ? <span className="font-normal text-muted"> · {String(s.class)}</span> : null}
+                      </span>
+                      <span className="mt-1 flex flex-wrap gap-1">
+                        {item.reasons.map(reason => (
+                          <span
+                            key={reason.code}
+                            className={`badge border ${reason.code === 'flagged' || reason.code === 'offline'
+                              ? 'border-danger-line bg-danger-soft text-danger'
+                              : 'border-warn-line bg-warn-soft text-warn'}`}
+                          >
+                            {reason.label}
+                          </span>
+                        ))}
+                      </span>
+                    </span>
+                    <span className="shrink-0 text-[11px] font-semibold text-primary">Buka detail</span>
+                  </button>
+                </li>
+              )
+            })}
+          </ul>
+          {attentionItems.length > 8 && (
+            <p className="hint">Dan {attentionItems.length - 8} peserta lain — gunakan filter “Perlu perhatian”.</p>
+          )}
+        </Panel>
+      )}
+
       {/* tabel siswa dengan status & aksi pengawas (FR-9.2, FR-9.4) */}
       <Panel
         title="Peserta"
@@ -462,7 +572,7 @@ export default function ReportLiveExam() {
           <TableToolbar count={students.length} label="peserta">
             <SearchBox
               value={search}
-              onChange={setSearch}
+              onChange={v => updateFilter('q', v)}
               label="Cari nama siswa"
               placeholder="Cari nama siswa…"
               className="w-full sm:w-52"
@@ -470,11 +580,24 @@ export default function ReportLiveExam() {
             <select
               className="input sm:max-w-44"
               value={classId}
-              onChange={e => setClassId(e.target.value)}
+              onChange={e => updateFilter('class_id', e.target.value)}
               aria-label="Filter kelas"
             >
               <option value="">Semua kelas</option>
               {classOptions.map(([cid, label]) => <option key={cid} value={cid}>{label}</option>)}
+            </select>
+            <select
+              className="input sm:max-w-48"
+              value={statusFilter}
+              onChange={e => updateFilter('status', e.target.value)}
+              aria-label="Filter status peserta"
+            >
+              <option value="">Semua status</option>
+              <option value="attention">Perlu perhatian</option>
+              <option value="working">Mengerjakan</option>
+              <option value="not_started">Belum mulai</option>
+              <option value="done">Selesai</option>
+              <option value="offline">Terputus / offline</option>
             </select>
             <button
               type="button"
@@ -498,18 +621,18 @@ export default function ReportLiveExam() {
             <table className="table-base responsive-table">
               <thead>
                 <tr>
+                  <th scope="col" className="w-10"><span className="sr-only">Buka detail</span></th>
                   <th scope="col">Nama</th>
-                  <th scope="col">Kelas</th>
                   <th scope="col">Progres</th>
                   <th scope="col">Status</th>
                   <th scope="col">Koneksi</th>
-                  <th scope="col">Pelanggaran</th>
-                  <th scope="col" className="num">Nilai</th>
-                  <th scope="col">Aksi</th>
+                  <th scope="col">Perlu perhatian</th>
                 </tr>
               </thead>
               <tbody>
                 {students.map((s, i) => {
+                  const key = liveStudentKey(s, String(i))
+                  const expanded = expandedKey === key
                   const st = attemptStatus(s.status)
                   const online = isOnline(s)
                   const violations = Number(s.violations ?? 0)
@@ -517,89 +640,156 @@ export default function ReportLiveExam() {
                   const totalQ = Number(s.total ?? 0)
                   const hasAttempt = Boolean(s.attempt_id)
                   const active = ['in_progress', 'working'].includes(String(s.status ?? ''))
+                  const reasons = attentionReasons(s, { nowMs: now, openAt: exam.open_at })
+                  const feedback = rowFeedback[String(s.student_id ?? key)]
+                  const name = String(s.name ?? '—')
+                  const scoreText = s.score !== undefined && s.score !== null ? String(s.score)
+                    : s.final_score !== undefined && s.final_score !== null ? String(s.final_score) : '—'
                   return (
-                    <tr key={String(s.attempt_id ?? `${s.student_id ?? i}-${s.attempt_no ?? 0}`)}>
-                      <td data-th="Nama">
-                        <div className="min-w-0">
-                          <span className="block font-semibold">{String(s.name ?? '—')}</span>
-                          {Number(s.attempt_no ?? 1) > 1 && (
-                            <span className="mt-0.5 inline-flex badge border border-border bg-canvas text-muted">
-                              percobaan {String(s.attempt_no)}
+                    <Fragment key={key}>
+                      <tr id={`live-row-${key}`} className={expanded ? 'bg-primary-soft/30' : ''}>
+                        <td data-th="Detail" className="!p-1">
+                          <button
+                            type="button"
+                            className="btn-quiet btn-sm !px-1.5"
+                            aria-expanded={expanded}
+                            aria-controls={`live-detail-${key}`}
+                            aria-label={`${expanded ? 'Tutup' : 'Buka'} detail ${name}`}
+                            onClick={() => setExpandedKey(expanded ? null : key)}
+                          >
+                            {expanded ? <IconChevronUp size={15} /> : <IconChevronDown size={15} />}
+                          </button>
+                        </td>
+                        <td data-th="Nama">
+                          <div className="min-w-0">
+                            <span className="block truncate font-semibold">{name}</span>
+                            <span className="block truncate text-[11px] text-muted">
+                              {String(s.class ?? '—')}
+                              {Number(s.attempt_no ?? 1) > 1 ? ` · percobaan ${String(s.attempt_no)}` : ''}
                             </span>
-                          )}
-                          {String(s.student_id ?? '') !== '' && (
-                            <Link
-                              className="btn-ghost btn-sm mt-1"
-                              to={`/students/${String(s.student_id)}`}
-                              title={`Buka track record ${String(s.name ?? '')}`}
-                            >
-                              <IconHistory size={13} /> Track record
-                            </Link>
-                          )}
-                        </div>
-                      </td>
-                      <td data-th="Kelas">{String(s.class ?? '—')}</td>
-                      <td data-th="Progres">
-                        <div className="flex flex-col items-end gap-1 sm:items-start">
-                          <span className="mono text-xs font-semibold">{answered}/{totalQ}</span>
-                          <div className="w-24 sm:w-28">
-                            <ProgressBar value={answered} max={Math.max(1, totalQ)} label={`Progres ${String(s.name ?? 'siswa')}`} />
+                            {feedback && (
+                              <span
+                                role="status"
+                                className={`mt-0.5 block text-[11px] font-medium ${feedback.tone === 'success' ? 'text-success' : 'text-warn'}`}
+                              >
+                                {feedback.text}
+                              </span>
+                            )}
                           </div>
-                        </div>
-                      </td>
-                      <td data-th="Status">
-                        <span className={`badge border ${softLine(st.cls)} ${st.cls}`}>{st.label}</span>
-                      </td>
-                      <td data-th="Koneksi">
-                        <span className={`inline-flex items-center gap-1.5 text-xs font-semibold ${online ? 'text-success' : 'text-danger'}`}>
-                          {online ? <IconWifi size={14} aria-hidden /> : <IconWifiOff size={14} aria-hidden />}
-                          {online ? 'Online' : 'Offline'}
-                        </span>
-                      </td>
-                      <td data-th="Pelanggaran">
-                        <div className="flex flex-wrap items-center justify-end gap-1 sm:justify-start">
-                          {violations > 0 ? (
-                            <span className={`badge border ${violations >= 3 ? 'border-danger-line bg-danger-soft text-danger' : 'border-warn-line bg-warn-soft text-warn'}`}>
-                              <span className="mono">{violations}×</span>
-                            </span>
+                        </td>
+                        <td data-th="Progres">
+                          <div className="flex items-center gap-2">
+                            <span className="mono shrink-0 text-xs font-semibold">{answered}/{totalQ}</span>
+                            <div className="w-20 sm:w-24">
+                              <ProgressBar value={answered} max={Math.max(1, totalQ)} label={`Progres ${name}`} />
+                            </div>
+                          </div>
+                        </td>
+                        <td data-th="Status">
+                          <span className={`badge border ${softLine(st.cls)} ${st.cls}`}>{st.label}</span>
+                        </td>
+                        <td data-th="Koneksi">
+                          <span className={`inline-flex items-center gap-1.5 text-xs font-semibold ${online ? 'text-success' : 'text-danger'}`}>
+                            {online ? <IconWifi size={14} aria-hidden /> : <IconWifiOff size={14} aria-hidden />}
+                            {online ? 'Online' : 'Offline'}
+                          </span>
+                        </td>
+                        <td data-th="Perlu perhatian">
+                          {reasons.length > 0 ? (
+                            <div className="flex flex-wrap items-center gap-1">
+                              {reasons.slice(0, 2).map(reason => (
+                                <span
+                                  key={reason.code}
+                                  className={`badge border ${['flagged', 'offline'].includes(reason.code)
+                                    ? 'border-danger-line bg-danger-soft text-danger'
+                                    : 'border-warn-line bg-warn-soft text-warn'}`}
+                                >
+                                  {reason.label}
+                                </span>
+                              ))}
+                              {reasons.length > 2 && <span className="text-[11px] text-muted">+{reasons.length - 2}</span>}
+                            </div>
                           ) : (
-                            <span className="text-xs text-muted">—</span>
+                            <span className="text-xs text-success">Aman</span>
                           )}
-                          {Boolean(s.flagged) && (
-                            <span className="badge border border-danger-line bg-danger-soft text-danger">dilaporkan curang</span>
-                          )}
-                        </div>
-                      </td>
-                      <td data-th="Nilai" className="num font-semibold">
-                        {s.score !== undefined && s.score !== null ? String(s.score)
-                          : s.final_score !== undefined && s.final_score !== null ? String(s.final_score) : '—'}
-                      </td>
-                      <td data-th="Aksi">
-                        {hasAttempt ? (
-                          <div className="flex flex-wrap justify-end gap-1.5 sm:justify-start">
-                            <button
-                              type="button"
-                              className="btn-ghost btn-sm"
-                              disabled={!active || busy}
-                              title={active ? 'Tambah waktu percobaan' : 'Hanya tersedia saat siswa sedang mengerjakan'}
-                              onClick={() => { setExtraMinutes(5); setExtending(s) }}
-                            >
-                              + Waktu
-                            </button>
-                            <button type="button" className="btn-quiet btn-sm" disabled={busy} onClick={() => setResetting(s)}>Reset</button>
-                            <button
-                              type="button"
-                              className="btn-quiet btn-sm !text-danger"
-                              disabled={!active || busy}
-                              title={active ? 'Kumpulkan jawaban sekarang' : 'Hanya tersedia saat siswa sedang mengerjakan'}
-                              onClick={() => setForcing(s)}
-                            >
-                              Paksa selesai
-                            </button>
-                          </div>
-                        ) : <span className="text-xs text-muted">Belum ada percobaan</span>}
-                      </td>
-                    </tr>
+                        </td>
+                      </tr>
+                      {expanded && (
+                        <tr>
+                          <td colSpan={6} className="!block !p-0" data-th="">
+                            <div id={`live-detail-${key}`} className="space-y-3 border-t border-border bg-canvas/60 p-3">
+                              <dl className="grid gap-x-4 gap-y-2 text-xs sm:grid-cols-2 lg:grid-cols-4">
+                                <div>
+                                  <dt className="section-label">Kelas</dt>
+                                  <dd className="mt-0.5 font-semibold">{String(s.class ?? '—')}</dd>
+                                </div>
+                                <div>
+                                  <dt className="section-label">Percobaan ke</dt>
+                                  <dd className="mt-0.5 font-semibold">{String(s.attempt_no ?? 1)}</dd>
+                                </div>
+                                <div>
+                                  <dt className="section-label">Nilai</dt>
+                                  <dd className="mono mt-0.5 font-semibold">{scoreText}</dd>
+                                </div>
+                                <div>
+                                  <dt className="section-label">Aktivitas terakhir</dt>
+                                  <dd className="mt-0.5 font-semibold">{s.last_activity ? fmtDateTime(s.last_activity) : '—'}</dd>
+                                </div>
+                                <div>
+                                  <dt className="section-label">Pelanggaran</dt>
+                                  <dd className="mt-0.5 font-semibold">{violations > 0 ? `${violations}×` : 'Tidak ada'}</dd>
+                                </div>
+                                <div>
+                                  <dt className="section-label">Status sistem</dt>
+                                  <dd className="mt-0.5 font-semibold">{isStudentFlagged(s) ? 'Dilaporkan curang' : 'Normal'}</dd>
+                                </div>
+                              </dl>
+                              {feedback && (
+                                <p role="status" className={`rounded border px-2.5 py-1.5 text-xs font-medium ${feedback.tone === 'success'
+                                  ? 'border-success-line bg-success-soft text-success'
+                                  : 'border-warn-line bg-warn-soft text-warn'}`}>
+                                  {feedback.text}
+                                </p>
+                              )}
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {hasAttempt ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      className="btn-ghost btn-sm"
+                                      disabled={!active || busy}
+                                      title={active ? 'Tambah waktu percobaan' : 'Hanya tersedia saat siswa sedang mengerjakan'}
+                                      onClick={() => { setExtraMinutes(5); setExtending(s) }}
+                                    >
+                                      + Waktu
+                                    </button>
+                                    <button type="button" className="btn-quiet btn-sm" disabled={busy} onClick={() => setResetting(s)}>Reset percobaan</button>
+                                    <button
+                                      type="button"
+                                      className="btn-quiet btn-sm !text-danger"
+                                      disabled={!active || busy}
+                                      title={active ? 'Kumpulkan jawaban sekarang' : 'Hanya tersedia saat siswa sedang mengerjakan'}
+                                      onClick={() => setForcing(s)}
+                                    >
+                                      Paksa selesai
+                                    </button>
+                                  </>
+                                ) : <span className="text-xs text-muted">Belum ada percobaan</span>}
+                                {String(s.student_id ?? '') !== '' && (
+                                  <Link
+                                    className="btn-ghost btn-sm ml-auto"
+                                    to={`/students/${String(s.student_id)}`}
+                                    title={`Buka track record ${name}`}
+                                  >
+                                    <IconHistory size={13} /> Track record
+                                  </Link>
+                                )}
+                              </div>
+                            </div>
+                          </td>
+                        </tr>
+                      )}
+                    </Fragment>
                   )
                 })}
               </tbody>
@@ -621,32 +811,39 @@ export default function ReportLiveExam() {
           </>
         }
       >
-        <div>
-          <label className="label" htmlFor="lv-min">Tambahan waktu (menit)</label>
-          <input
-            id="lv-min"
-            type="number"
-            min={1}
-            step={1}
-            className="input"
-            value={extraMinutes}
-            onChange={e => setExtraMinutes(Number(e.target.value) || 0)}
-          />
-          <p className="hint mt-1">
-            Durasi dikirim ke server: <span className="mono font-semibold text-text">{extraMinutes * 60}</span> detik
-          </p>
+        <div className="space-y-3">
+          <Callout tone="warn">
+            Menambah waktu untuk <b>{String(extending?.name ?? 'siswa')}</b>
+            {extending?.class ? ` (${String(extending.class)})` : ''}. Waktu berjalan siswa bertambah, tetapi
+            batas waktu ujian tetap mengikuti jadwal.
+          </Callout>
+          <div>
+            <label className="label" htmlFor="lv-min">Tambahan waktu (menit)</label>
+            <input
+              id="lv-min"
+              type="number"
+              min={1}
+              step={1}
+              className="input"
+              value={extraMinutes}
+              onChange={e => setExtraMinutes(Number(e.target.value) || 0)}
+            />
+            <p className="hint mt-1">
+              Durasi dikirim ke server: <span className="mono font-semibold text-text">{extraMinutes * 60}</span> detik
+            </p>
+          </div>
         </div>
       </Modal>
 
       <ConfirmDialog
-        open={!!resetting} title="Reset percobaan?" busy={busy}
-        message={`Percobaan ${resetting?.name ?? ''} dihapus & siswa mengerjakan ulang dari awal.`}
-        confirmLabel="Ya, reset"
+        open={!!resetting} title={`Reset percobaan ${String(resetting?.name ?? '')}?`} busy={busy}
+        message={`Percobaan ${String(resetting?.name ?? '')}${resetting?.class ? ` (${String(resetting.class)})` : ''} akan dihapus dan siswa mengerjakan ulang dari awal. Nilai percobaan saat ini tidak dapat dikembalikan.`}
+        confirmLabel="Ya, reset percobaan"
         onConfirm={resetAttempt} onClose={() => setResetting(null)}
       />
       <ConfirmDialog
-        open={!!forcing} title="Paksa selesai?" danger busy={busy} confirmLabel="Ya, paksa selesai"
-        message={`Jawaban ${forcing?.name ?? ''} dikumpulkan sekarang apa adanya.`}
+        open={!!forcing} title={`Paksa selesai ${String(forcing?.name ?? '')}?`} danger busy={busy} confirmLabel="Ya, paksa selesai"
+        message={`Jawaban ${String(forcing?.name ?? '')}${forcing?.class ? ` (${String(forcing.class)})` : ''} akan dikumpulkan sekarang apa adanya. Siswa tidak dapat melanjutkan atau mengubah jawaban.`}
         onConfirm={forceSubmit} onClose={() => setForcing(null)}
       />
     </div>

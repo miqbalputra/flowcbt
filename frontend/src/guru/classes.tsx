@@ -27,7 +27,10 @@ export default function Classes() {
     queryFn: async () => unwrapList(await api(`/classes${qs(showArchived ? { include_archived: 'true' } : {})}`)),
   })
 
-  function refresh() { void qc.invalidateQueries({ queryKey: ['classes'] }) }
+  function refresh() {
+    void qc.invalidateQueries({ queryKey: ['classes'] })
+    void qc.invalidateQueries({ queryKey: ['dashboard'] })
+  }
 
   async function save(e: FormEvent) {
     e.preventDefault()

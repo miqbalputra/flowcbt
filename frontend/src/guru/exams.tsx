@@ -5,6 +5,7 @@ import { useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from 'react-router-dom'
 import { api } from '@/lib/api'
+import { trackEvent } from '@/lib/telemetry'
 import { toast } from '@/components/toast'
 import { ConfirmDialog } from '@/components/modal'
 import {
@@ -80,6 +81,8 @@ export default function Exams() {
   function refresh() {
     void qc.invalidateQueries({ queryKey: ['exams'] })
     void qc.invalidateQueries({ queryKey: ['dashboard'] })
+    void qc.invalidateQueries({ queryKey: ['reports', 'live'] })
+    void qc.invalidateQueries({ queryKey: ['reports', 'history'] })
   }
 
   async function publish() {
@@ -91,6 +94,7 @@ export default function Exams() {
       const token = String(d.token ?? '')
       if (token) await copyText(token, 'Token ujian disalin')
       toast(`Ujian dipublish! Kode ujian: ${String(d.exam_code || '—')}`, 'success')
+      trackEvent('funnel.exam_published', { props: { page: '/exams' } })
       setPublishing(null)
       refresh()
     } catch (err) {

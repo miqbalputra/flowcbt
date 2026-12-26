@@ -13,8 +13,9 @@ import { useNavigate, useParams } from 'react-router-dom'
 import { getAttempt, getAnswers, putAnswer, saveAttempt, getQueuedQuestionIds } from '../db'
 import {
   enqueue, registerAttempt, unregisterAttempt, uuid, setAttemptStart, kick,
-  subscribeSync,
+  subscribeSync, getEngineState, type EngineState,
 } from '../lib/sync'
+import { COPY, studentAnswerLabel, submitOutcomeCopy, userFacingErrorMessage } from '@/lib/messageCatalog'
 import { recoverSubmit } from '../lib/submit-recovery'
 import { reportViolation, getServerAttempt, toEpochMs, normalizeQuestions, type ServerAttemptView } from '../lib/student-api'
 import { fmtClock, getProfile } from '../lib/util'
@@ -71,6 +72,7 @@ export default function Attempt() {
   const [locked, setLocked] = useState(false)
   const [finishing, setFinishing] = useState(false)
   const [finishError, setFinishError] = useState('')
+  const [syncState, setSyncState] = useState<EngineState>(() => getEngineState())
   const [isFs, setIsFs] = useState(false)
   const [fsStep, setFsStep] = useState<number>(() => {
     try {
@@ -235,7 +237,7 @@ export default function Attempt() {
         void mergeFromServer(hydrated)
       } catch (e) {
         if (!alive) return
-        toast(`Gagal menyiapkan ujian: ${e instanceof Error ? e.message : 'penyimpanan lokal bermasalah'}`, 'error')
+        toast(`Gagal menyiapkan ujian: ${userFacingErrorMessage(e, 'penyimpanan perangkat bermasalah')}`, 'error')
         nav('/s/exams', { replace: true })
       }
     })()
@@ -246,11 +248,13 @@ export default function Attempt() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id])
 
-  // detak detik
+  // detak detik + status penyimpanan persisten
   useEffect(() => {
     const t = setInterval(() => setNow(Date.now()), 1000)
     return () => clearInterval(t)
   }, [])
+
+  useEffect(() => subscribeSync(setSyncState), [])
 
   // status layar penuh (tombol di header)
   useEffect(() => {
@@ -538,7 +542,7 @@ export default function Attempt() {
         recRef.current = outcome.record
         setRec(outcome.record)
       }
-      if (!outcome.final || !outcome.reconciled) throw new Error(outcome.message)
+      if (!outcome.final || !outcome.reconciled) throw new Error(submitOutcomeCopy(outcome))
       pendingFinishRef.current = false
       setFinishError('')
       // Only a fully accepted, fully reconciled new submit returns through
@@ -548,7 +552,7 @@ export default function Attempt() {
         ? `/s/attempt/${id}/done` : `/s/attempt/${id}/review`
       nav(destination, { replace: auto })
     } catch (e) {
-      const message = e instanceof Error ? e.message : 'Sinkronisasi belum selesai. Coba lagi.'
+      const message = userFacingErrorMessage(e, 'Pengiriman jawaban belum selesai. Coba lagi.')
       setFinishError(message)
       toast(message, 'warn')
     } finally {
@@ -800,7 +804,8 @@ export default function Attempt() {
           <span className="hidden text-[11px] text-muted lg:inline">{rec.exam_name}</span>
 
           <div className="ml-auto flex items-center gap-2">
-            <ConnStatus />
+            <span className="sm:hidden"><ConnStatus short /></span>
+            <span className="hidden sm:inline"><ConnStatus /></span>
             {hasDeadline && (
               <span
                 role="timer"
@@ -863,6 +868,14 @@ export default function Attempt() {
           </button>
         </div>
       )}
+      {!syncState.online && !locked && (
+        <div
+          role="status"
+          className="shrink-0 border-b border-primary-line bg-primary-soft px-3 py-2 text-center text-xs font-medium text-primary"
+        >
+          {COPY.student.offline}
+        </div>
+      )}
 
       {/* ===================== BADAN: SOAL + DAFTAR SOAL ===================== */}
       <main className="exam-main">
@@ -884,8 +897,22 @@ export default function Attempt() {
                       <IconFlag size={11} /> Ragu-ragu
                     </span>
                   )}
-                  <span className="ml-auto hidden text-[11px] text-muted md:block">
-                    Jawaban tersimpan otomatis
+                  <span
+                    className="ml-auto hidden text-[11px] text-muted sm:block"
+                    role="status"
+                    aria-live="polite"
+                  >
+                    {studentAnswerLabel(
+                      syncState.deadLetters > 0 ? 'failed'
+                        : !syncState.online ? 'saved'
+                          : (syncState.syncing || syncState.pending > 0) ? 'sending'
+                            : syncState.lastAckedAt ? 'received' : 'saved',
+                    )}
+                    {syncState.lastAckedAt
+                      ? ` · terakhir terkirim ${new Date(syncState.lastAckedAt).toLocaleTimeString('id-ID', {
+                        hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'Asia/Jakarta',
+                      })} WIB`
+                      : ''}
                   </span>
                 </div>
 
@@ -1130,7 +1157,7 @@ export default function Attempt() {
             disabled={finishing}
             onClick={() => { setConfirmOpen(false); void finish() }}
           >
-            <IconCheck size={16} /> {finishing ? 'Menyinkronkan jawaban…' : 'Ya, kirim jawaban'}
+            <IconCheck size={16} /> {finishing ? 'Mengirim jawaban…' : 'Ya, kirim jawaban'}
           </button>
           <button type="button" className="btn-ghost btn-block" onClick={() => setConfirmOpen(false)}>
             Kembali mengerjakan

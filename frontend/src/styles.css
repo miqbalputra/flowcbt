@@ -976,3 +976,14 @@ td a:not([class*="btn"]), a.lnk, a.auth-label {
   overflow-wrap: anywhere;
 }
 .rich-text img[aria-busy="true"] { opacity: 0.65; }
+
+/* Cetak panduan bantuan (UX-06) */
+@media print {
+  .no-print { display: none !important; }
+  .skip-link { display: none !important; }
+  body { background: #fff !important; color: #000 !important; }
+  main { max-width: none !important; padding: 0 !important; }
+}
+
+/* Tombol bantuan di footer/header tetap nyaman disentuh */
+.help-compact { min-height: 44px; min-width: 44px; }

@@ -66,6 +66,17 @@ export function fmtDateLong(value: unknown): string {
   })
 }
 
+/** Contoh terbaca untuk guru: "Senin, 22 Nov 2026, 18.00 WIB". */
+export function fmtDateTimeLong(value: unknown): string {
+  const date = guruDate(value)
+  if (Number.isNaN(date.getTime())) return '—'
+  const formatted = date.toLocaleString('id-ID', {
+    weekday: 'long', day: 'numeric', month: 'short', year: 'numeric',
+    hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: GURU_TIME_ZONE,
+  })
+  return `${formatted} WIB`
+}
+
 export function fmtDayMonth(value: unknown): string {
   const date = guruDate(value)
   return Number.isNaN(date.getTime()) ? '—' : date.toLocaleDateString('id-ID', {

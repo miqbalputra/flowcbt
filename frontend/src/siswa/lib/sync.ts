@@ -16,6 +16,7 @@ import {
   backoffDelay, normalizeSyncResponse, shouldDeletePhotoAfterResponse,
 } from './offline-utils'
 import { userFacingErrorMessage } from '../../lib/messageCatalog'
+import { trackEvent } from '../../lib/telemetry'
 
 export interface EngineState {
   online: boolean
@@ -284,6 +285,19 @@ async function flushInternal(attemptId: string, atGeneration: number): Promise<b
           attemptId, claimId, rows, acked, rejected, response.status ?? '',
         )
         await reconcileAnswerDirty(attemptId)
+        trackEvent('sync.batch_sent', {
+          durationMs: batchElapsedMs(rows),
+          props: { count: applied.acked.length, page: '/s/attempt/:id' },
+        })
+        if (applied.acked.length) {
+          trackEvent('funnel.answer_saved_ack', { props: { count: applied.acked.length } })
+        }
+        if (applied.rejected.length) {
+          trackEvent('sync.dead_letter', {
+            outcome: 'error',
+            props: { count: applied.rejected.length, page: '/s/attempt/:id' },
+          })
+        }
         if (applied.acked.length && atGeneration === generation && currentAttempt === attemptId) {
           setState({ lastAckedAt: Date.now() })
         }
@@ -312,6 +326,9 @@ async function flushInternal(attemptId: string, atGeneration: number): Promise<b
     }
     const count = (failures.get(attemptId) ?? 0) + 1
     failures.set(attemptId, count)
+    trackEvent('sync.retry', {
+      outcome: 'error', errorCode: err?.code, props: { retry_count: count, page: '/s/attempt/:id' },
+    })
     scheduleRetry(attemptId, count)
     await refreshState(attemptId, atGeneration)
     return false

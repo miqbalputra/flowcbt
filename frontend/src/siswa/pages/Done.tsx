@@ -1,6 +1,7 @@
 // Done — status ACK/pengiriman + hasil bila dirilis. Polling single-flight,
 // backoff+jitter, endpoint ringan, dan rekonsiliasi queue bahkan setelah final.
 import { useEffect, useRef, useState } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import { Link, useParams } from 'react-router-dom'
 import { getAttempt } from '../db'
 import { getMyResult, getAttemptStatus } from '../lib/student-api'
@@ -15,6 +16,7 @@ import { fmtDateTime } from '../types'
 import {
   COPY, humanFinalStatus, studentAnswerLabel, submitOutcomeCopy, technicalDetail, userFacingErrorMessage,
 } from '@/lib/messageCatalog'
+import { trackEvent } from '@/lib/telemetry'
 
 interface ResultRow {
   score?: number
@@ -33,13 +35,28 @@ const EMPTY_QUEUE: QueueSnapshot = { pending: 0, deadLetters: 0, resolvedDeadLet
 
 export default function Done() {
   const { id = '' } = useParams()
+  const qc = useQueryClient()
   const [rec, setRec] = useState<AttemptRecord | null>(null)
   const [res, setRes] = useState<ResultRow | null>(null)
   const [serverMeta, setServerMeta] = useState<{ name?: string; code?: string; count?: number } | null>(null)
   const [syncState, setSyncState] = useState<SyncView>('pending')
   const [message, setMessage] = useState<string>(COPY.student.sendingFinal)
   const manualRefreshRef = useRef<() => void>(() => {})
+  const scoreTrackedRef = useRef(false)
   const [checking, setChecking] = useState(false)
+
+  useEffect(() => {
+    void qc.invalidateQueries({ queryKey: ['student'] })
+  }, [qc])
+
+  useEffect(() => {
+    if (scoreTrackedRef.current) return
+    const score = res?.final_score ?? res?.score
+    if (typeof score === 'number' && res?.show_score !== false) {
+      scoreTrackedRef.current = true
+      trackEvent('funnel.score_released_view', { props: { page: '/s/attempt/:id/done' } })
+    }
+  }, [res])
 
   useEffect(() => {
     let alive = true

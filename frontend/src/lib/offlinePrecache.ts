@@ -47,12 +47,10 @@ export function collectOfflinePrecacheFiles(bundle: OutputBundle): Set<string> {
   return files
 }
 
-/// Subset font non-Latin tidak diperlukan untuk bahasa Indonesia dan tidak
-/// boleh ikut precache offline (Rencana 26 — EF-03).
-const NON_LATIN_FONT = /(?:inter|jetbrains-mono)-(?:cyrillic|greek|vietnamese)[^/]*\.woff2?$/i
-
-/** Non-JS (HTML/CSS/font Latin/icon/manifest) tetap diprecache; hanya JS staf
- *  dan subset font non-Latin yang difilter. */
+/** Non-JS (HTML/CSS/icon/manifest) tetap diprecache; hanya JS staf yang
+ *  difilter. Font (subset Latin hasil EF-03) tidak masuk precache service worker
+ *  karena aset ber-hash sudah di-cache HTTP browser dan anggaran precache siswa
+ *  ≤ 600 KB; tampilan tetap memakai font yang sama saat online/HTTP cache. */
 export function filterOfflinePrecacheEntries<T extends { url: string; revision?: string | null }>(
   entries: T[],
   allowedJavaScript: Set<string> | undefined,
@@ -63,7 +61,7 @@ export function filterOfflinePrecacheEntries<T extends { url: string; revision?:
   return entries.filter(entry => {
     const file = normalizePrecacheFile(entry.url)
     if (/\.m?js$/i.test(file) && !allowedJavaScript.has(file)) return false
-    if (NON_LATIN_FONT.test(file)) return false
+    if (/\.woff2?$/i.test(file)) return false
     // vite-plugin-pwa dapat menambahkan ikon/manifest yang sudah masuk glob.
     // Dedupe hanya bila URL+revision identik; varian revisi tetap dipertahankan.
     const key = JSON.stringify([entry.url, entry.revision ?? null])

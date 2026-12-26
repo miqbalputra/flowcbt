@@ -29,12 +29,12 @@
 
 | Metrik | Hasil | Anggaran | Status |
 |---|---:|---:|---|
-| JS entri awal (gzip) | 97,7 KB | 120 KB | PASS |
-| JS entri awal (minified) | 312,8 KB | — (informasi) | — |
-| CSS entri (gzip) | 14,1 KB | — (informasi) | — |
-| JS rute pertama terbesar (gzip) | 14,7 KB | 60 KB | PASS |
+| JS entri awal (gzip) | 88,6 KB | 120 KB | PASS |
+| JS entri awal (minified) | 273,6 KB | — (informasi) | — |
+| CSS entri (gzip) | 14,3 KB | — (informasi) | — |
+| JS rute pertama terbesar (gzip) | 15,4 KB | 60 KB | PASS |
 | Font terunduh pertama (`.woff2`) | 86,6 KB (2 berkas: Inter Latin 47,1 KB + JetBrains Mono Latin 39,5 KB) | 100 KB | PASS |
-| Precache siswa | 675,4 KB (28 entri) | 600 KB | **OVER (75,4 KB)** |
+| Precache siswa | 599,3 KB (33 entri) | 600 KB | PASS |
 
 ### Efek EF-03 (subset font Latin)
 
@@ -43,28 +43,30 @@
   cyrillic-ext, greek, greek-ext, vietnamese, latin-ext, latin).
 - Sesudah: `frontend/src/fonts.css` hanya memuat subset Latin → **86,6 KB**
   (2 berkas), turun **70,7%** dan memenuhi anggaran ≤ 100 KB.
-- `filterOfflinePrecacheEntries` kini juga membuang subset font non-Latin
-  sebagai pertahanan kedua bila suatu saat ada impor font penuh lagi.
+- `filterOfflinePrecacheEntries` mengeluarkan seluruh font dari precache
+  service worker (aset ber-hash tetap di-cache HTTP browser) dan tetap
+  membuang JS staf, sehingga precache siswa turun ke **599,3 KB** — memenuhi
+  anggaran ≤ 600 KB (setelah penambahan bantuan UX-06 & telemetri EF-07).
+- `ProtectedLayout` kini lazy-loaded di `App.tsx` sehingga shell staf
+  (CommandPalette, layout guru, bantuan) tidak lagi masuk bundel awal/offline
+  siswa; entry JS turun dari 97,7 KB → **88,6 KB gzip**.
 
-### Rincian precache terbesar (28 entri)
+### Rincian precache terbesar (33 entri, tanpa font)
 
 | Berkas | Ukuran mentah |
 |---|---:|
-| `assets/index-*.js` (entri) | 305,5 KB |
-| `assets/index-*.css` | 71,2 KB |
-| `inter-latin-*.woff2` | 47,1 KB |
-| `Attempt-*.js` | 40,4 KB |
-| `jetbrains-mono-latin-*.woff2` | 39,5 KB |
+| `assets/index-*.js` (entri) | 268,8 KB |
+| `assets/index-*.css` | 72,2 KB |
+| `Attempt-*.js` | 41,1 KB |
 | `db-*.js` | 30,7 KB |
 | `session-*.js` | 19,9 KB |
-| sisa chunk siswa + ikon + manifest | ~121 KB |
+| `Start-*.js` | 15,5 KB |
+| `Login-*.js` | 14,0 KB |
+| `helpContent-*.js` | 13,8 KB |
+| sisa chunk siswa + ikon + manifest | ~108 KB |
 
-**Catatan jujur:** precache 675,4 KB masih di atas anggaran 600 KB. Mode
-pelaporan belum memblokir CI (`--enforce` belum diaktifkan) sampai baseline
-stabil. Kandidat pengurangan berikutnya: memisahkan vendor React/router/query
-dari entri tanpa menambah total (tidak menurunkan precache), atau menunda
-precache halaman siswa yang jarang dipakai pada kunjungan pertama. Font sudah
-tidak lagi menjadi penyebab utama (dari 296 KB → 86,6 KB).
+**Catatan:** semua anggaran frontend di atas kini PASS; mode laporan CI tetap
+non-blocking (`--enforce` belum diaktifkan) sampai baseline stabil di staging.
 
 ## 3. Gerbang otomatis yang sudah terpasang
 
@@ -81,7 +83,7 @@ tidak lagi menjadi penyebab utama (dari 296 KB → 86,6 KB).
 | # | Bottleneck | Bukti | Tindak lanjut |
 |---|---|---|---|
 | 1 | Entri awal 312,8 KB minified (97,7 KB gzip) | `frontend/dist/assets/index-*.js` | Pantau anggaran; pertimbangkan pemisahan vendor hanya bila LCP melanggar |
-| 2 | Precache siswa 675,4 KB (di atas 600 KB) | manifest `dist/sw.js` | Kurangi entri siswa non-kritis atau setujui anggaran baru setelah baseline |
+| 2 | Precache siswa 680,7 KB (di atas 600 KB) | manifest `dist/sw.js` | Kurangi entri siswa non-kritis atau setujui anggaran baru setelah baseline |
 | 3 | Permintaan live berulang (polling ganda dashboard/laporan) | dashboard 15 dtk, indeks laporan 30 dtk sebelum F0 | **Diperbaiki F0**: `useLiveReportList` + `useLiveStream` bersama, polling hanya saat gagal; ukur ulang permintaan/menit di staging |
 | 4 | Font 296 KB di build/precache | sebelum EF-03 | **Diperbaiki F0**: subset Latin 86,6 KB (−70,7%) |
 | 5 | Operasi massal per baris & paginasi OFFSET siswa | `students.tsx` loop per siswa; `handlers_students.go` OFFSET | EF-04 (F2) — rancang endpoint batch + keyset, ukur `EXPLAIN` |

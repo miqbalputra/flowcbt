@@ -162,6 +162,20 @@ func runOnce(ctx context.Context, a *app.App) {
 	safeRun(ctx, a, "email", runEmailJobs)
 	safeRun(ctx, a, "proctor-snapshots", cleanupProctorSnapshots)
 	safeRun(ctx, a, "student-import-idempotency", cleanupStudentImportIdempotency)
+	safeRun(ctx, a, "telemetry-retention", cleanupTelemetryEvents)
+}
+
+// cleanupTelemetryEvents membatasi retensi event telemetri (90 hari).
+func cleanupTelemetryEvents(ctx context.Context, a *app.App) {
+	tag, err := a.DB.Admin.Exec(ctx,
+		`DELETE FROM telemetry_events WHERE created_at < now() - interval '90 days'`)
+	if err != nil {
+		slog.Warn("worker cleanup telemetri gagal", "err", err)
+		return
+	}
+	if n := tag.RowsAffected(); n > 0 {
+		slog.Info("worker telemetri: event kedaluwarsa dihapus", "jumlah", n)
+	}
 }
 
 // safeRun menjalankan satu tahap worker dengan deadline dan perlindungan

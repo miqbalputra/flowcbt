@@ -5,6 +5,7 @@ import { useEffect, useState, type InputHTMLAttributes, type ReactNode } from 'r
 import { Navigate, useNavigate } from 'react-router-dom'
 import { LogoMark, IconEmpty, IconLogout } from '@/components/icons'
 import { ThemeToggle } from '@/components/ThemeToggle'
+import { HelpButton } from '@/components/HelpPanel'
 import { logoutErrorDetail, logoutErrorMessage, type LogoutResult } from '@/lib/logout'
 import { COPY } from '@/lib/messageCatalog'
 import { studentLogoutWithResult } from '../lib/student-api'
@@ -108,7 +109,8 @@ export function SiswaLayout({
       <footer className="border-t border-border bg-surface">
         <div className={`mx-auto flex w-full ${max} flex-col gap-1 px-4 py-3 text-[11px] text-muted sm:flex-row sm:items-center sm:justify-between`}>
           <span>FlowCBT — Ujian Berbasis Komputer</span>
-          <span className="flex items-center gap-1.5">
+          <span className="flex flex-wrap items-center gap-1.5">
+            <HelpButton compact />
             <span className="sm:hidden"><ConnStatus /></span>
             {footerNote ?? 'Hubungi pengawas bila mengalami kendala teknis.'}
           </span>

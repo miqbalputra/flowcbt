@@ -7,8 +7,9 @@ import { useNavigate } from 'react-router-dom'
 import {
   IconSearch, IconX, IconBank, IconExam, IconStudents, IconClass,
   IconDashboard, IconChart2, IconShield, IconSettings, IconCredit,
-  IconClock, IconPlay, IconPlus, IconGrid, IconClipboard,
+  IconClock, IconPlay, IconPlus, IconGrid, IconClipboard, IconInfo,
 } from '@/components/icons'
+import { searchHelp } from '@/lib/helpContent'
 import { useDialogA11y } from './useDialogA11y'
 
 type Hit = {
@@ -50,6 +51,7 @@ const PAGES: PageEntry[] = [
   { to: '/reports/live', label: 'Pantauan Live', sub: 'Pantau peserta secara real-time', Icon: IconPlay, tone: 'pages', keywords: ['live', 'pantau', 'monitoring', 'real-time', 'langsung', 'sedang berlangsung', 'pantauan'] },
   { to: '/reports/history', label: 'Riwayat Ujian', sub: 'Arsip ujian yang sudah lewat', Icon: IconClock, tone: 'pages', keywords: ['riwayat', 'arsip', 'history', 'ujian lama', 'sudah lewat', 'lampau'] },
   { to: '/cheating', label: 'Anti-Curang', sub: 'Pantau & tinjau kecurangan', Icon: IconShield, tone: 'pages', keywords: ['anti curang', 'curang', 'kecurangan', 'salin', 'copy paste', 'monitor', 'pelanggaran'] },
+  { to: '/telemetry', label: 'Telemetri', sub: 'Funnel, Web Vitals & sinkronisasi tanpa PII', Icon: IconChart2, tone: 'pages', keywords: ['telemetri', 'metrik', 'web vitals', 'performa', 'funnel', 'error'] },
   { to: '/billing', label: 'Langganan', sub: 'Paket, kuota & tagihan', Icon: IconCredit, tone: 'pages', keywords: ['langganan', 'paket', 'kuota', 'tagihan', 'bayar', 'billing', 'harga', 'upgrade', 'paket aktif'] },
   { to: '/settings', label: 'Pengaturan', sub: 'Akun, keamanan & preferensi', Icon: IconSettings, tone: 'pages', keywords: ['pengaturan', 'akun', 'profil', 'sandi', 'password', 'kata sandi', 'keamanan', 'tema', 'gelap terang', 'preferensi', 'sekolah'] },
 ]
@@ -155,6 +157,15 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
   useDialogA11y(open, onClose, panelRef, inputRef)
 
   const pageHits = useMemo(() => query.length < 2 ? [] : matchPages(query), [query])
+  const helpHits = useMemo<Hit[]>(() => query.length < 2 ? [] : searchHelp(query).map(topic => ({
+    id: `help-${topic.id}`,
+    title: topic.title,
+    sub: topic.summary,
+    to: `/help?topic=${encodeURIComponent(topic.id)}`,
+    group: 'Bantuan',
+    Icon: IconInfo,
+    tone: 'pages',
+  })), [query])
   const emptyRows = useMemo<Hit[]>(() => [
     ...recent.map(item => ({ ...item, id: `recent-${item.to}-${item.title}`, group: 'Terakhir dibuka' })),
     ...QUICK_PAGES.map(page => ({
@@ -167,7 +178,7 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
       tone: page.tone,
     })),
   ], [recent])
-  const flat = query.length < 2 ? emptyRows : pageHits
+  const flat = query.length < 2 ? emptyRows : [...pageHits, ...helpHits]
 
   useEffect(() => {
     if (!open) return
@@ -263,14 +274,14 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
             ref={inputRef}
             type="search"
             className="h-11 min-w-0 flex-1 bg-transparent text-[15px] outline-none placeholder:text-muted"
-            placeholder="Cari halaman atau fitur (mis. kartu, laporan, tema)…"
+            placeholder="Cari halaman, fitur, atau bantuan (mis. kartu, offline, tema)…"
             value={queryText}
             onChange={event => setQueryText(event.target.value)}
             role="combobox"
             aria-expanded="true"
             aria-controls="cp-listbox"
             aria-activedescendant={flat[active] ? optionId(active) : undefined}
-            aria-label="Kata kunci navigasi halaman dan fitur"
+            aria-label="Kata kunci navigasi halaman, fitur, dan bantuan"
             aria-describedby="cp-help"
             autoComplete="off"
             spellCheck={false}
@@ -301,14 +312,14 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
 
           {query.length >= 2 && flat.length > 0 && (
             <>
-              <div className="px-2 pb-1 pt-2 text-[10px] font-bold uppercase tracking-[0.09em] text-muted">Halaman &amp; Fitur · {flat.length}</div>
+              <div className="px-2 pb-1 pt-2 text-[10px] font-bold uppercase tracking-[0.09em] text-muted">Halaman, Fitur &amp; Bantuan · {flat.length}</div>
               {flat.map((hit, index) => renderRow(hit, index))}
             </>
           )}
           {query.length >= 2 && flat.length === 0 && (
             <div className="px-3 py-8 text-center">
-              <p className="mb-1 text-sm font-medium">Tidak ada halaman atau fitur yang cocok untuk “{query}”</p>
-              <p className="text-xs text-muted">Coba kata kunci lain, misalnya “ujian”, “siswa”, “laporan”, atau “tema”.</p>
+              <p className="mb-1 text-sm font-medium">Tidak ada halaman, fitur, atau bantuan yang cocok untuk “{query}”</p>
+              <p className="text-xs text-muted">Coba kata kunci lain, misalnya “ujian”, “siswa”, “offline”, “laporan”, atau “tema”.</p>
             </div>
           )}
         </div>
@@ -317,7 +328,7 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
           <span><kbd className="mono rounded border border-border bg-surface px-1.5">↑↓</kbd> navigasi</span>
           <span><kbd className="mono rounded border border-border bg-surface px-1.5">Enter</kbd> buka</span>
           <span><kbd className="mono rounded border border-border bg-surface px-1.5">Esc</kbd> tutup</span>
-          <span className="ml-auto hidden sm:inline">Pencarian halaman/fitur lokal</span>
+          <span className="ml-auto hidden sm:inline">Pencarian halaman, fitur &amp; bantuan lokal</span>
         </div>
       </div>
     </div>,

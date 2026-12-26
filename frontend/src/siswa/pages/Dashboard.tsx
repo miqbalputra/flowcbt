@@ -1,9 +1,10 @@
 // Dashboard peserta (/s/exams) — "Ayo Ujian": ringkasan status, filter mapel,
 // daftar ujian gaya portal (kartu baris + rel status) dan panel petunjuk.
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { errMessage, fmtDateTime } from '../lib/util'
 import { myExams } from '../lib/student-api'
+import { useStudentQuery } from '../lib/useStudentData'
 import { SiswaLayout, Panel, EmptyState } from '../components/SiswaLayout'
 import { Tabs } from '@/guru/ui'
 import {
@@ -16,29 +17,15 @@ type Bucket = { open: StudentExam[]; upcoming: StudentExam[]; done: StudentExam[
 const EMPTY: Bucket = { open: [], upcoming: [], done: [] }
 
 export default function Dashboard() {
-  const [data, setData] = useState<Bucket>(EMPTY)
-  const [loading, setLoading] = useState(true)
-  const [err, setErr] = useState('')
   const [q, setQ] = useState('')
   const [subject, setSubject] = useState('')
   const [tab, setTab] = useState<'all' | 'open' | 'upcoming' | 'done'>('all')
-
-  useEffect(() => {
-    let alive = true
-    myExams()
-      .then(d => {
-        if (!alive) return
-        setData({ open: d.open ?? [], upcoming: d.upcoming ?? [], done: d.done ?? [] })
-        setLoading(false)
-      })
-      .catch(e => {
-        setErr(errMessage(e))
-        setLoading(false)
-      })
-    return () => {
-      alive = false
-    }
-  }, [])
+  const exams = useStudentQuery(['me', 'exams'], myExams, { staleTime: 15_000 })
+  const data: Bucket = exams.data
+    ? { open: exams.data.open ?? [], upcoming: exams.data.upcoming ?? [], done: exams.data.done ?? [] }
+    : EMPTY
+  const loading = exams.isLoading
+  const err = exams.isError ? errMessage(exams.error) : ''
 
   const subjects = useMemo(() => {
     const set = new Set<string>()
@@ -131,7 +118,7 @@ export default function Dashboard() {
                   <div>
                     <p className="font-semibold text-danger">Gagal memuat daftar ujian</p>
                     <p className="mt-0.5 text-muted">{err}</p>
-                    <button className="btn-ghost btn-sm mt-2" onClick={() => window.location.reload()}>Coba lagi</button>
+                    <button className="btn-ghost btn-sm mt-2" onClick={() => void exams.refetch()}>Coba lagi</button>
                   </div>
                 </div>
               </div>

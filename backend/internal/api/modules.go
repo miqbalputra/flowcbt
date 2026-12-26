@@ -13,6 +13,7 @@ import (
 	"flowcbt/backend/internal/questionsets"
 	"flowcbt/backend/internal/reports"
 	"flowcbt/backend/internal/students"
+	"flowcbt/backend/internal/telemetry"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -31,7 +32,8 @@ func mountModules(a *app.App, r chi.Router) {
 	exams.Init(a).Routes(r)        // ujian & pengerjaan (PRD M5–M8)
 	reports.Init(a).Routes(r)
 	cards.Init(a).Routes(r) // kartu ujian (kartu peserta TKA) + identitas sekolah
-	registered := []string{"questionsets", "students", "exams", "reports", "cards"}
+	telemetry.Init(a).Routes(r)
+	registered := []string{"questionsets", "students", "exams", "reports", "cards", "telemetry"}
 	_ = registered
 }
 

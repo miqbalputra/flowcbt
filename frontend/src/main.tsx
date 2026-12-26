@@ -11,7 +11,10 @@ import { registerSessionCleanup } from './lib/api'
 import { clearStaffQueryCache } from './lib/staffSession'
 import { clearStudentImportDrafts } from './lib/studentImportCleanup'
 import { useAuth } from './stores/auth'
+import { initWebVitals } from './lib/telemetry'
 import './styles.css'
+
+initWebVitals()
 
 function SessionCleanupBridge() {
   const queryClient = useQueryClient()

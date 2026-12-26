@@ -1,10 +1,12 @@
 // Riwayat ujian siswa (/s/history) — tabel ringkas + pencarian.
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { SiswaLayout, Panel, EmptyState } from '../components/SiswaLayout'
 import { fmtDateTime } from '../types'
 import { IconChart2, IconSearch, IconTrophy, IconAlertCircle } from '@/components/icons'
 import { studentRequest } from '../lib/session'
+import { useStudentQuery } from '../lib/useStudentData'
+import { errMessage } from '../lib/util'
 
 interface HistoryItem {
   id: string
@@ -15,34 +17,20 @@ interface HistoryItem {
   [k: string]: unknown
 }
 
+async function fetchHistory(): Promise<HistoryItem[]> {
+  const r = await studentRequest<HistoryItem[]>('/student/me/history')
+  const raw = (r as unknown as { data?: unknown })?.data ?? r
+  return Array.isArray(raw)
+    ? (raw as HistoryItem[]).map((row, i) => ({ ...row, id: String(row.id ?? row.exam_id ?? `h${i}`) }))
+    : []
+}
+
 export default function History() {
-  const [items, setItems] = useState<HistoryItem[]>([])
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState('')
   const [q, setQ] = useState('')
-
-  const load = useCallback(() => {
-    setLoading(true)
-    setError('')
-    studentRequest<HistoryItem[]>('/student/me/history')
-      .then(r => {
-        const raw = (r as unknown as { data?: unknown })?.data ?? r
-        setItems(
-          Array.isArray(raw)
-            ? (raw as HistoryItem[]).map((r, i) => ({ ...r, id: String(r.id ?? r.exam_id ?? `h${i}`) }))
-            : [],
-        )
-        setLoading(false)
-      })
-      .catch(e => {
-        setError((e as { message?: string })?.message || 'Gagal memuat riwayat — periksa koneksimu.')
-        setLoading(false)
-      })
-  }, [])
-
-  useEffect(() => {
-    load()
-  }, [load])
+  const history = useStudentQuery(['me', 'history'], fetchHistory, { staleTime: 30_000 })
+  const items = useMemo(() => history.data ?? [], [history.data])
+  const loading = history.isLoading
+  const error = history.isError ? errMessage(history.error) : ''
 
   const filtered = useMemo(() => {
     const s = q.trim().toLowerCase()
@@ -103,7 +91,7 @@ export default function History() {
                 <div>
                   <p className="font-semibold text-danger">Gagal memuat riwayat</p>
                   <p className="mt-0.5 text-muted">{error}</p>
-                  <button className="btn-ghost btn-sm mt-2" onClick={load}>Coba lagi</button>
+                  <button className="btn-ghost btn-sm mt-2" onClick={() => void history.refetch()}>Coba lagi</button>
                 </div>
               </div>
             </div>

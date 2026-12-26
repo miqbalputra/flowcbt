@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link, useNavigate } from 'react-router-dom'
 import { api } from '@/lib/api'
+import { trackEvent } from '@/lib/telemetry'
 import { toast } from '@/components/toast'
 import { ConfirmDialog } from '@/components/modal'
 import { useAuth } from '@/stores/auth'
@@ -17,7 +18,7 @@ import {
   SearchBox,
   SkeletonRows,
 } from '../ui'
-import { asDict, copyText, errCode, errMessage, fmtDateTime, qs, unwrap, unwrapList, qRows, type Dict } from '../types'
+import { asDict, copyText, errCode, errMessage, fmtDateTime, fmtDateTimeLong, qs, unwrap, unwrapList, qRows, type Dict } from '../types'
 import { useCursorPagination } from '../useCursorPagination'
 import {
   applyExamTemplate,
@@ -66,6 +67,7 @@ export default function ExamWizard() {
   const storage = typeof window === 'undefined' ? undefined : window.sessionStorage
   const [initial] = useState(() => loadWizardState(storage, storageKey))
   const [step, setStep] = useState(initial.step)
+  const [mode, setMode] = useState<'cepat' | 'lengkap'>('cepat')
   const [form, setForm] = useState<ExamForm>(initial.form)
   const [busy, setBusy] = useState(false)
   const [done, setDone] = useState<WizardDone | null>(initial.done)
@@ -164,6 +166,16 @@ export default function ExamWizard() {
   const chosenSet = matchingQuestionSet(loadedChosenSet, selectedQset.data, form.question_set_id)
   const draftProblems = validateExamForm(form, { questionSet: chosenSet, studentProblem })
   const publishProblems = validateExamForm(form, { publish: true, questionSet: chosenSet, studentProblem })
+  // Mode cepat: 4 langkah inti (Aturan memakai default cerdas); mode lengkap
+  // menampilkan kelima langkah termasuk semua opsi lanjutan.
+  const visibleSteps = mode === 'cepat' ? [0, 1, 2, 4] : [0, 1, 2, 3, 4]
+  const visibleIndex = Math.max(0, visibleSteps.indexOf(step))
+  const loginModeText = LOGIN_MODES.find(item => item.value === form.login_mode)?.label ?? 'Keduanya (default)'
+
+  function changeMode(nextMode: 'cepat' | 'lengkap') {
+    setMode(nextMode)
+    if (nextMode === 'cepat' && step === 3) setStep(4)
+  }
 
   function stepProblem(): string {
     return draftProblems.find(problem => problem.step === step)?.message ?? ''
@@ -178,13 +190,24 @@ export default function ExamWizard() {
       return
     }
     setStepError('')
-    setStep(value => Math.min(value + 1, STEPS.length - 1))
+    const nextIndex = visibleSteps.findIndex(index => index > step)
+    setStep(nextIndex >= 0 ? visibleSteps[nextIndex] : STEPS.length - 1)
+  }
+
+  function prev() {
+    const prior = [...visibleSteps].reverse().find(index => index < step)
+    setStep(prior ?? 0)
   }
 
   function goToStep(target: number) {
     if (busy || locked || target > step) return
     setStepError('')
     setStep(target)
+  }
+
+  function openProblem(target: number) {
+    if (target === 3 && mode === 'cepat') setMode('lengkap')
+    goToStep(target)
   }
 
   function resetWizard() {
@@ -276,6 +299,7 @@ export default function ExamWizard() {
         setDone(nextDone)
         persist({ examId: id, assignmentsSaved: true, done: nextDone })
         toast('Ujian diterbitkan', 'success')
+        trackEvent('funnel.exam_published', { props: { page: '/exams/new' } })
       } catch (error) {
         if (errCode(error) !== 'ALREADY_PUBLISHED') throw error
         // Respons publish sebelumnya mungkin hilang di jaringan. Ambil token
@@ -321,12 +345,38 @@ export default function ExamWizard() {
         bodyClassName="space-y-2.5"
         action={<button type="button" className="btn-quiet btn-sm" disabled={busy} onClick={() => setResetOpen(true)}>Mulai ulang</button>}
       >
-        <ol className="grid grid-cols-5 gap-1.5 sm:gap-2" aria-label="Langkah pembuatan ujian">
-          {STEPS.map((label, i) => {
+        <div className="flex flex-wrap items-center gap-2 rounded-md border border-border bg-canvas p-2">
+          <span className="text-xs font-semibold">Kecepatan pengaturan</span>
+          <div className="inline-flex rounded-md border border-border bg-surface p-0.5" role="group" aria-label="Mode pengaturan ujian">
+            <button
+              type="button"
+              aria-pressed={mode === 'cepat'}
+              onClick={() => changeMode('cepat')}
+              className={`min-h-11 rounded px-2.5 text-xs font-semibold ${mode === 'cepat' ? 'bg-primary-bg text-primary-fg' : 'text-muted hover:text-text'}`}
+            >
+              Cepat
+            </button>
+            <button
+              type="button"
+              aria-pressed={mode === 'lengkap'}
+              onClick={() => changeMode('lengkap')}
+              className={`min-h-11 rounded px-2.5 text-xs font-semibold ${mode === 'lengkap' ? 'bg-primary-bg text-primary-fg' : 'text-muted hover:text-text'}`}
+            >
+              Atur lengkap
+            </button>
+          </div>
+          <span className="hint">
+            {mode === 'cepat'
+              ? 'Langkah inti saja; aturan ujian memakai default cerdas (bisa diubah kapan saja).'
+              : 'Tampilkan semua langkah termasuk aturan pengerjaan & anti-curang.'}
+          </span>
+        </div>
+        <ol className={`grid gap-1.5 sm:gap-2 ${mode === 'cepat' ? 'grid-cols-4' : 'grid-cols-5'}`} aria-label="Langkah pembuatan ujian">
+          {visibleSteps.map((i, order) => {
             const active = i === step
             const doneStep = i < step
             return (
-              <li key={label} className="min-w-0">
+              <li key={STEPS[i]} className="min-w-0">
                 <button
                   type="button"
                   aria-current={active ? 'step' : undefined}
@@ -350,7 +400,7 @@ export default function ExamWizard() {
                           : 'border-border bg-canvas text-muted'
                     }`}
                   >
-                    {doneStep ? <IconCheck size={12} /> : i + 1}
+                    {doneStep ? <IconCheck size={12} /> : order + 1}
                   </span>
                   <span
                     className={`hidden min-w-0 truncate text-[12px] font-semibold sm:block ${
@@ -359,14 +409,18 @@ export default function ExamWizard() {
                   >
                     {STEP_SHORT[i]}
                   </span>
+                  <span className="sr-only">
+                    Langkah {order + 1} dari {visibleSteps.length}: {STEP_SHORT[i]}
+                    {active ? ' (aktif)' : doneStep ? ' (selesai)' : ''}
+                  </span>
                 </button>
               </li>
             )
           })}
         </ol>
         <p className="text-xs text-muted sm:hidden">
-          Langkah <span className="mono font-semibold text-text">{step + 1}</span> dari{' '}
-          <span className="mono font-semibold text-text">{STEPS.length}</span> · {STEPS[step]}
+          Langkah <span className="mono font-semibold text-text">{visibleIndex + 1}</span> dari{' '}
+          <span className="mono font-semibold text-text">{visibleSteps.length}</span> · {STEPS[step]}
         </p>
         <p className="hidden text-xs text-muted sm:block">
           Langkah aktif ditandai biru, langkah selesai hijau. Klik langkah sebelumnya untuk kembali.
@@ -387,6 +441,54 @@ export default function ExamWizard() {
             {stepError}
           </Callout>
         </div>
+      )}
+
+      {/* ringkasan berjalan: selalu terlihat dan diperbarui saat isian berubah */}
+      {!done && (
+        <Panel title="Ringkasan Berjalan" icon={<IconClipboard size={15} />} bodyClassName="space-y-2">
+          <dl className="grid gap-x-4 gap-y-2 text-xs sm:grid-cols-2 lg:grid-cols-3">
+            <div className="min-w-0">
+              <dt className="section-label">Nama ujian</dt>
+              <dd className="mt-0.5 truncate font-semibold">{form.name.trim() || '—'}</dd>
+            </div>
+            <div className="min-w-0">
+              <dt className="section-label">Paket soal</dt>
+              <dd className="mt-0.5 truncate font-semibold">{String(chosenSet?.title ?? '—')}</dd>
+            </div>
+            <div className="min-w-0">
+              <dt className="section-label">Peserta</dt>
+              <dd className="mt-0.5 font-semibold">
+                <span className="mono">{form.class_ids.length}</span> kelas ·{' '}
+                <span className="mono">{form.student_ids.length}</span> siswa
+              </dd>
+            </div>
+            <div className="min-w-0">
+              <dt className="section-label">Durasi & percobaan</dt>
+              <dd className="mt-0.5 font-semibold">
+                <span className="mono">{form.duration_minutes}</span> menit · <span className="mono">{form.max_attempts}</span>×
+              </dd>
+            </div>
+            <div className="min-w-0">
+              <dt className="section-label">Jadwal (WIB)</dt>
+              <dd className="mt-0.5 break-words text-[11.5px] font-semibold">
+                {form.open_at ? fmtDateTimeLong(form.open_at) : 'Buka belum diisi'}
+                {form.close_at ? ` — ${fmtDateTimeLong(form.close_at)}` : ' — tutup belum diisi'}
+              </dd>
+            </div>
+            <div className="min-w-0">
+              <dt className="section-label">Aturan</dt>
+              <dd className="mt-0.5 break-words font-semibold">
+                KKM <span className="mono">{form.kkm_score}</span> · anti-curang {form.anti_cheat_enabled ? 'aktif' : 'nonaktif'}
+              </dd>
+            </div>
+          </dl>
+          <p className="rounded border border-border bg-canvas px-2.5 py-2 text-[11.5px] leading-relaxed text-muted">
+            <b className="text-text">Pratinjau yang dilihat siswa:</b>{' '}
+            {form.name.trim() || 'Ujian'} · {form.duration_minutes} menit · {loginModeText} ·{' '}
+            {form.show_score ? 'nilai tampil setelah selesai' : 'nilai disembunyikan sampai dirilis guru'} ·{' '}
+            {form.anti_cheat_enabled ? 'deteksi keluar aplikasi aktif' : 'tanpa deteksi keluar aplikasi'}.
+          </p>
+        </Panel>
       )}
 
       {/* ---------- langkah 1: info ---------- */}
@@ -629,7 +731,7 @@ export default function ExamWizard() {
                   value={form.open_at}
                   onChange={e => set('open_at', e.target.value)}
                 />
-                {form.open_at && <p className="hint mt-1">Tampil: {fmtDateTime(form.open_at)}</p>}
+                {form.open_at && <p className="hint mt-1">Tampil: {fmtDateTimeLong(form.open_at)}</p>}
               </div>
               <div>
                 <label className="label" htmlFor="ex-close">Tutup (WIB)</label>
@@ -640,7 +742,7 @@ export default function ExamWizard() {
                   value={form.close_at}
                   onChange={e => set('close_at', e.target.value)}
                 />
-                {form.close_at && <p className="hint mt-1">Tampil: {fmtDateTime(form.close_at)}</p>}
+                {form.close_at && <p className="hint mt-1">Tampil: {fmtDateTimeLong(form.close_at)}</p>}
               </div>
             </div>
             <div>
@@ -874,12 +976,19 @@ export default function ExamWizard() {
           ) : publishProblems.length > 0 ? (
             <div role="alert">
               <Callout tone="warn" title="Belum siap diterbitkan" icon={<IconWarn size={16} />}>
-                <ul className="list-disc space-y-1 pl-5">
-                  {publishProblems.map(problem => <li key={`${problem.step}-${problem.message}`}>{problem.message}</li>)}
+                <ul className="mt-1 space-y-1">
+                  {publishProblems.map(problem => (
+                    <li key={`${problem.step}-${problem.message}`}>
+                      <button
+                        type="button"
+                        className="text-left font-semibold underline decoration-primary/40 underline-offset-2 hover:!text-primary"
+                        onClick={() => openProblem(problem.step)}
+                      >
+                        Langkah {problem.step + 1}: {problem.message}
+                      </button>
+                    </li>
+                  ))}
                 </ul>
-                <button type="button" className="btn-ghost btn-sm mt-2" onClick={() => goToStep(publishProblems[0].step)}>
-                  Buka langkah {publishProblems[0].step + 1}
-                </button>
               </Callout>
             </div>
           ) : null}
@@ -910,8 +1019,9 @@ export default function ExamWizard() {
             </div>
             <div className="min-w-0">
               <dt className="section-label">Buka — tutup</dt>
-              <dd className="mono mt-0.5 break-words text-xs font-semibold">
-                {fmtDateTime(form.open_at)} <IconRight size={11} className="inline-block align-middle" /> {fmtDateTime(form.close_at)}
+              <dd className="mt-0.5 break-words text-[11.5px] font-semibold">
+                {form.open_at ? fmtDateTimeLong(form.open_at) : '—'}
+                <span className="block">{form.close_at ? fmtDateTimeLong(form.close_at) : '—'}</span>
               </dd>
             </div>
             <div className="min-w-0">
@@ -962,7 +1072,7 @@ export default function ExamWizard() {
       {!done && (
         <div className="flex flex-col-reverse gap-2 sm:flex-row sm:items-center sm:justify-between">
           {step > 0 ? (
-            <button type="button" className="btn-ghost" onClick={() => goToStep(step - 1)} disabled={busy || locked}>
+            <button type="button" className="btn-ghost" onClick={prev} disabled={busy || locked}>
               <IconLeft size={15} /> Kembali
             </button>
           ) : (

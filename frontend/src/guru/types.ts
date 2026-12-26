@@ -69,7 +69,7 @@ export function fmtRp(n: unknown): string {
 }
 export {
   GURU_TIME_ZONE, wibInputToIso, toWibInput,
-  fmtDate, fmtDateTime, fmtDateLong, fmtDayMonth, fmtTime, fmtYear,
+  fmtDate, fmtDateTime, fmtDateLong, fmtDateTimeLong, fmtDayMonth, fmtTime, fmtYear,
 } from './time'
 /** durasi detik → "12 menit 30 detik" */
 export function fmtDuration(seconds: unknown): string {

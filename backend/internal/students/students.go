@@ -62,6 +62,8 @@ func (m *Module) Routes(r chi.Router) {
 
 		r.Get("/students", m.listStudents)
 		r.Post("/students", m.createStudent)
+		r.Post("/students/batch/move-class", m.batchMoveClass)
+		r.Post("/students/batch/deactivate", m.batchDeactivate)
 		r.Get("/students/import/template", m.importTemplate)
 		r.Post("/students/import/preview", m.importPreview)
 		r.Post("/students/import/commit", m.importCommit)

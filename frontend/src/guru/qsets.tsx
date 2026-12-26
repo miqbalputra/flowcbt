@@ -252,7 +252,6 @@ export default function Qsets() {
                   <button
                     type="button" className="mt-2.5 block w-full text-left"
                     onClick={() => nav(`/question-sets/${r.id}/edit`)}
-                    aria-label={`Buka editor paket ${title}`}
                   >
                     <h3 className="line-clamp-2 text-[15px] font-bold leading-snug transition-colors hover:text-primary">
                       {title}

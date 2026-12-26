@@ -139,10 +139,12 @@ func (r *liveResource) get(ctx context.Context, kind string, key liveCacheKey, l
 	r.mu.Lock()
 	now := r.now()
 	if entry, ok := r.cache[key]; ok && now.Before(entry.expires) {
+		liveCacheHits.Add(1)
 		snapshot := entry.snapshot
 		r.mu.Unlock()
 		return snapshot, nil
 	}
+	liveCacheMisses.Add(1)
 	if call, ok := r.flights[key]; ok {
 		r.mu.Unlock()
 		return waitLiveCall(ctx, call)
@@ -219,13 +221,17 @@ func (r *liveResource) storeLiveCacheLocked(key liveCacheKey, snapshot liveSnaps
 	}
 	r.cache[key] = liveCacheEntry{snapshot: snapshot, expires: now.Add(r.cacheTTL), created: now, size: len(snapshot.json)}
 	r.cacheBytes += len(snapshot.json)
+	liveCacheEntries.Store(int64(len(r.cache)))
+	liveCacheBytes.Store(int64(r.cacheBytes))
 }
 
 func (r *liveResource) tryAcquireSSE() bool {
 	select {
 	case r.sseSlots <- struct{}{}:
+		liveSSEActive.Add(1)
 		return true
 	default:
+		liveSSERejected.Add(1)
 		return false
 	}
 }
@@ -233,6 +239,7 @@ func (r *liveResource) tryAcquireSSE() bool {
 func (r *liveResource) releaseSSE() {
 	select {
 	case <-r.sseSlots:
+		liveSSEActive.Add(-1)
 	default:
 	}
 }

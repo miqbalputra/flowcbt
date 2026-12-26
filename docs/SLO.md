@@ -39,11 +39,18 @@ Metrik yang sudah diekspos:
 - `flowcbt_db_pool_max_conns{pool}`
 - `flowcbt_db_pool_acquired_conns{pool}`
 - `flowcbt_db_pool_empty_acquire_total{pool}`
+- `flowcbt_live_cache_hits_total`, `flowcbt_live_cache_misses_total`
+- `flowcbt_live_cache_entries`, `flowcbt_live_cache_bytes`
+- `flowcbt_sse_clients`, `flowcbt_sse_rejected_total`
 
-Metrik yang masih memerlukan instrumentasi lanjutan (jangan diklaim aktif):
+Telemetri produk/performa (EF-07) tersedia di halaman admin `/telemetry`
+(ringkasan 30 hari: funnel tugas, tingkat error, p75 LCP/INP/CLS, kesehatan
+sinkronisasi) tanpa PII.
 
-- `sse_clients`, `sse_dropped_total`, `worker_jobs_failed_total`, `email_outbox_pending`
-- metrik klien untuk keberhasilan sinkronisasi dan Web Vitals
+Metrik yang masih memerlukan instrumentasi/ekspor lanjutan:
+
+- `sse_dropped_total` (pengiriman frame gagal), `worker_jobs_failed_total`, `email_outbox_pending`
+- ekspor otomatis metrik klien (Web Vitals/sync) ke Prometheus; saat ini dilihat lewat `/telemetry`
 
 ## 4. Alarm minimum
 
@@ -55,6 +62,9 @@ Metrik yang masih memerlukan instrumentasi lanjutan (jangan diklaim aktif):
 | Worker berhenti | Heartbeat hilang > 2 menit | Restart worker dan periksa job gagal |
 | Disk/media penuh | Penggunaan > 80% | Bersihkan berkas sementara/retensi, tambah kapasitas |
 | Kegagalan restore | Drill gagal atau > RTO | Blokir rilis besar sampai pulih |
+| Telemetri: error funnel | rasio error > 1% selama 5 menit | Buka `/telemetry`, periksa kode error & rilis terakhir |
+| Telemetri: sinkronisasi tertunda | `sync.retry` / `sync.dead_letter` naik signifikan | Periksa `/telemetry` panel sinkronisasi dan koneksi siswa |
+| Web Vitals memburuk | p75 LCP > 2,5 dtk atau INP > 200 ms | Periksa bundel/rute yang berubah, ulangi audit anggaran |
 
 ## 5. Bukti yang wajib disimpan
 

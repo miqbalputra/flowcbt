@@ -11,9 +11,10 @@ import { examErrorCode, examErrorMessage } from '../lib/exam-errors'
 import { preloadStudentMedia } from '../lib/student-media'
 import { SiswaLayout, Panel, MetaRow, TextField } from '../components/SiswaLayout'
 import { toast } from '@/components/toast'
+import { trackEvent } from '@/lib/telemetry'
 import {
   IconAlertCircle, IconCheck, IconClipboard, IconClock, IconExam, IconInfo,
-  IconKey, IconShield, IconStudents, IconWarn,
+  IconKey, IconMonitor, IconShield, IconStudents, IconWarn, IconWifi, IconWifiOff,
 } from '@/components/icons'
 import type { AttemptRecord, AttemptPackage, FetchedQuestion } from '../types'
 
@@ -48,6 +49,20 @@ export default function Start() {
   const [err, setErr] = useState('')
   const [busy, setBusy] = useState(false)
   const [stage, setStage] = useState<LoadStage>('idle')
+  const [online, setOnline] = useState(() => typeof navigator === 'undefined' ? true : navigator.onLine)
+  const [storageOk] = useState(() => typeof indexedDB !== 'undefined')
+  const [fullscreenOk] = useState(() => typeof document !== 'undefined' && Boolean(document.fullscreenEnabled))
+
+  useEffect(() => {
+    const on = () => setOnline(true)
+    const off = () => setOnline(false)
+    window.addEventListener('online', on)
+    window.addEventListener('offline', off)
+    return () => {
+      window.removeEventListener('online', on)
+      window.removeEventListener('offline', off)
+    }
+  }, [])
 
   useEffect(() => {
     let alive = true
@@ -95,6 +110,7 @@ export default function Start() {
     try {
       setStage('server')
       const res = await startExam(id, token.trim())
+      trackEvent('funnel.student_exam_started', { props: { page: '/s/exams/:id/start' } })
       const pack = (res.package ?? ({} as AttemptPackage)) as AttemptPackage
       const previous = await getAttempt(res.attempt_id)
       let view: Awaited<ReturnType<typeof getServerAttempt>> | null = null
@@ -158,6 +174,9 @@ export default function Start() {
         ? `/s/attempt/${res.attempt_id}/done`
         : `/s/attempt/${res.attempt_id}`)
     } catch (er) {
+      trackEvent('funnel.student_exam_started', {
+        outcome: 'error', errorCode: examErrorCode(er), props: { page: '/s/exams/:id/start' },
+      })
       setErr(examErrorMessage(er, getProfile().isGuest))
       setStage('idle')
       setBusy(false)
@@ -171,6 +190,19 @@ export default function Start() {
       titleIcon={<IconExam size={17} />}
       width="lg"
     >
+      {!online && (
+        <div
+          role="status"
+          className="mb-4 flex items-start gap-2 rounded-md border border-warn-line bg-warn-soft p-3 text-[13px] leading-relaxed text-warn"
+        >
+          <IconWifiOff size={16} className="mt-0.5 shrink-0" aria-hidden />
+          <span>
+            <b>Tidak ada internet.</b> Sambungkan internet untuk memulai ujian. Setelah mulai, jawabanmu tetap
+            tersimpan di perangkat ini dan akan dikirim otomatis.
+          </span>
+        </div>
+      )}
+
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.05fr)]">
         {/* ---------------- identitas ujian ---------------- */}
         <div className="space-y-4">
@@ -197,6 +229,50 @@ export default function Start() {
             </dl>
           </Panel>
 
+          <Panel title="Pemeriksaan Perangkat" icon={<IconMonitor size={15} />}>
+            <ul className="space-y-2 text-[13px]">
+              <li className="flex items-start justify-between gap-3">
+                <span className="inline-flex items-center gap-2 text-muted">
+                  {online ? <IconWifi size={15} className="text-success" aria-hidden /> : <IconWifiOff size={15} className="text-danger" aria-hidden />}
+                  Internet
+                </span>
+                <span className={`text-right font-semibold ${online ? 'text-success' : 'text-danger'}`}>
+                  {online ? 'Terhubung' : 'Tidak ada internet'}
+                </span>
+              </li>
+              <li className="flex items-start justify-between gap-3">
+                <span className="inline-flex items-center gap-2 text-muted">
+                  {storageOk ? <IconCheck size={15} className="text-success" aria-hidden /> : <IconWarn size={15} className="text-danger" aria-hidden />}
+                  Penyimpanan perangkat
+                </span>
+                <span className={`text-right font-semibold ${storageOk ? 'text-success' : 'text-danger'}`}>
+                  {storageOk ? 'Siap menyimpan jawaban' : 'Tidak didukung'}
+                </span>
+              </li>
+              {cameraOn && (
+                <li className="flex items-start justify-between gap-3">
+                  <span className="text-muted">Persetujuan kamera</span>
+                  <span className={`text-right font-semibold ${camOk ? 'text-success' : cameraRequired ? 'text-warn' : 'text-muted'}`}>
+                    {camOk ? 'Disetujui' : cameraRequired ? 'Wajib disetujui' : 'Opsional'}
+                  </span>
+                </li>
+              )}
+              <li className="flex items-start justify-between gap-3">
+                <span className="text-muted">Mode layar penuh</span>
+                <span className={`text-right font-semibold ${fullscreenOk ? 'text-success' : 'text-muted'}`}>
+                  {fullscreenOk ? 'Didukung' : 'Tidak tersedia'}
+                </span>
+              </li>
+            </ul>
+            {(!online || !storageOk) && (
+              <p role="status" className="mt-2.5 rounded border border-warn-line bg-warn-soft p-2 text-[12px] leading-relaxed text-warn">
+                {!online
+                  ? 'Sambungkan internet untuk mengunduh paket soal dan memulai ujian.'
+                  : 'Perangkat ini tidak menyediakan penyimpanan lokal yang diperlukan. Gunakan peramban lain atau hubungi pengawas.'}
+              </p>
+            )}
+          </Panel>
+
           <div className="rounded-md border border-primary-line bg-primary-soft p-3 text-[13px] leading-relaxed">
             <div className="mb-1 flex items-center gap-1.5 font-semibold text-primary">
               <IconInfo size={15} /> Sebelum menekan Mulai
@@ -204,6 +280,7 @@ export default function Start() {
             <ul className="list-disc space-y-1 pl-5 text-text">
               <li>Pastikan perangkat terhubung internet — paket soal diunduh sekali di awal.</li>
               <li>Setelah paket tersimpan, pengerjaan tetap berjalan walau koneksi terputus.</li>
+              <li>Tidak ada internet? Jawabanmu tetap tersimpan di perangkat ini dan akan dikirim otomatis.</li>
               <li>Jangan menutup atau menghapus data peramban selama ujian berlangsung.</li>
               <li>Waktu dihitung server sejak kamu menekan Mulai.</li>
             </ul>
@@ -247,6 +324,18 @@ export default function Start() {
           </Panel>
 
           <Panel title="Tata Tertib Ujian" icon={<IconShield size={15} />}>
+            <div className="mb-2.5 flex flex-wrap gap-1.5 text-[11px]">
+              <span className="badge border border-border bg-canvas text-muted">
+                Durasi <b className="mono text-text">{Number(detail?.duration_minutes ?? 0)} menit</b>
+              </span>
+              <span className="badge border border-border bg-canvas text-muted">
+                {detail?.free_navigation === false ? 'Satu arah' : 'Navigasi bebas'}
+              </span>
+              <span className="badge border border-border bg-canvas text-muted">
+                {rules.anti_cheat_enabled === false ? 'Tanpa deteksi keluar' : 'Anti-curat aktif'}
+              </span>
+              {rules.camera_enabled && <span className="badge border border-border bg-canvas text-muted">Kamera berkala</span>}
+            </div>
             <ul className="space-y-1.5">
               {ruleItems(rules).map((r, i) => (
                 <li key={i} className="flex items-start gap-2 text-[13px] leading-relaxed">
@@ -303,12 +392,21 @@ export default function Start() {
               <button
                 type="button"
                 className="btn btn-primary btn-block btn-lg"
-                disabled={busy || detailBlocked || !agree || !tokenOk || (cameraRequired && cameraOn && !camOk)}
+                disabled={busy || detailBlocked || !agree || !tokenOk || (cameraRequired && cameraOn && !camOk) || !online || !storageOk}
                 onClick={submit}
+                aria-describedby="start-explain"
               >
                 <IconCheck size={18} />
                 {busy ? 'Menyiapkan…' : 'Mulai Ujian'}
               </button>
+              <p id="start-explain" className="text-center text-[11px] leading-relaxed text-muted">
+                Setelah menekan <b>Mulai Ujian</b>: paket soal disimpan ke perangkat, waktu mulai berjalan di
+                server, lalu kamu dibawa ke halaman soal.
+                {!agree && ' Centang persetujuan tata tertib untuk mengaktifkan tombol.'}
+                {agree && !tokenOk && ' Masukkan token ujian terlebih dahulu.'}
+                {agree && tokenOk && !online && ' Sambungkan internet untuk memulai.'}
+                {agree && tokenOk && online && cameraRequired && cameraOn && !camOk && ' Persetujuan kamera wajib dicentang.'}
+              </p>
               <Link to="/s/exams" className="btn-ghost btn-block">Batal, kembali ke daftar</Link>
             </div>
           </Panel>

@@ -28,6 +28,7 @@ import {
   copyText,
   errMessage,
   fmtDateTime,
+  fmtDateTimeLong,
   qs,
   toWibInput,
   unwrap,
@@ -111,6 +112,8 @@ export default function ExamDetail() {
     void qc.invalidateQueries({ queryKey: ['exams'] })
     void qc.invalidateQueries({ queryKey: ['exams', id, 'attempts'] })
     void qc.invalidateQueries({ queryKey: ['dashboard'] })
+    void qc.invalidateQueries({ queryKey: ['reports', 'live'] })
+    void qc.invalidateQueries({ queryKey: ['reports', 'live', id] })
   }
 
   async function saveSchedule() {
@@ -383,7 +386,7 @@ export default function ExamDetail() {
                   value={sched.open_at}
                   onChange={ev => setSched(s => ({ ...s, open_at: ev.target.value }))}
                 />
-                {sched.open_at && <p className="hint mt-1">Tampil: {fmtDateTime(sched.open_at)}</p>}
+                {sched.open_at && <p className="hint mt-1">Tampil: {fmtDateTimeLong(sched.open_at)}</p>}
               </div>
               <div>
                 <label className="label" htmlFor="ed-close">Tutup (WIB)</label>
@@ -394,7 +397,7 @@ export default function ExamDetail() {
                   value={sched.close_at}
                   onChange={ev => setSched(s => ({ ...s, close_at: ev.target.value }))}
                 />
-                {sched.close_at && <p className="hint mt-1">Tampil: {fmtDateTime(sched.close_at)}</p>}
+                {sched.close_at && <p className="hint mt-1">Tampil: {fmtDateTimeLong(sched.close_at)}</p>}
               </div>
               <div>
                 <label className="label" htmlFor="ed-dur">Durasi (menit)</label>

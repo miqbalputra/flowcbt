@@ -2,7 +2,9 @@
 import { lazy, Suspense, useEffect, type ElementType } from 'react'
 import { Link, Navigate, Route, Routes, useLocation } from 'react-router-dom'
 import { ThemeToggle } from './components/ThemeToggle'
-import ProtectedLayout from './guru/layout'
+// Layout guru dimuat lazy agar bundel awal/offline siswa tidak membawa
+// shell staf (CommandPalette, bantuan guru, ikon navigasi) — EF-03.
+const ProtectedLayout = lazy(() => import('./guru/layout'))
 
 const Login = lazy(() => import('./guru/auth/login'))
 const Register = lazy(() => import('./guru/auth/register'))
@@ -29,6 +31,8 @@ const ReportsHistory = lazy(() => import('./guru/reports/history'))
 const ReportExam = lazy(() => import('./guru/reports/exam'))
 const Billing = lazy(() => import('./guru/billing'))
 const Settings = lazy(() => import('./guru/settings'))
+const TelemetryPage = lazy(() => import('./guru/telemetry'))
+const HelpCenter = lazy(() => import('./pages/HelpCenter'))
 const SiswaRoutes = lazy(() => import('./siswa/SiswaRoutes'))
 
 function RouteFallback() {
@@ -80,6 +84,8 @@ const TITLE_RULES: Array<[RegExp, string]> = [
   [/^\/reports/, 'Laporan'],
   [/^\/billing/, 'Langganan'],
   [/^\/settings/, 'Pengaturan'],
+  [/^\/telemetry/, 'Telemetri'],
+  [/^\/help/, 'Pusat Bantuan'],
 ]
 
 function titleForPath(pathname: string, search = ''): string {
@@ -148,8 +154,9 @@ export default function App() {
         <Route path="/register" element={page(Register)} />
         <Route path="/forgot-password" element={page(Forgot)} />
         <Route path="/reset-password" element={page(Reset)} />
+        <Route path="/help" element={page(HelpCenter)} />
 
-        <Route element={<ProtectedLayout />}>
+        <Route element={<Suspense fallback={<RouteFallback />}><ProtectedLayout /></Suspense>}>
           <Route path="/dashboard" element={page(Dashboard)} />
           <Route path="/classes" element={page(Classes)} />
           <Route path="/students" element={page(Students)} />
@@ -170,6 +177,7 @@ export default function App() {
           <Route path="/reports/exams/:id" element={page(ReportExam)} />
           <Route path="/billing" element={page(Billing)} />
           <Route path="/settings" element={page(Settings)} />
+          <Route path="/telemetry" element={page(TelemetryPage)} />
         </Route>
 
         <Route path="/s/*" element={page(SiswaRoutes)} />

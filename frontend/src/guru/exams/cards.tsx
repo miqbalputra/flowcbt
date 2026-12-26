@@ -256,14 +256,24 @@ export default function ExamCards() {
                           >
                             <IconDownload size={14} />
                           </button>
-                          <a
-                            className={`btn-ghost btn-sm !px-2 ${c.phone ? '' : 'pointer-events-none opacity-40'}`}
-                            href={c.phone ? `https://wa.me/${waNumber(c.phone)}?text=${encodeURIComponent(c.whatsapp)}` : undefined}
-                            target="_blank" rel="noreferrer" aria-label={`Kirim WhatsApp ${c.name}`}
-                            title={c.phone ? 'Kirim kartu via WhatsApp' : 'Nomor WhatsApp belum ada'}
-                          >
-                            <IconPhone size={14} />
-                          </a>
+                          {c.phone ? (
+                            <a
+                              className="btn-ghost btn-sm !px-2"
+                              href={`https://wa.me/${waNumber(c.phone)}?text=${encodeURIComponent(c.whatsapp)}`}
+                              target="_blank" rel="noreferrer" aria-label={`Kirim WhatsApp ${c.name}`}
+                              title="Kirim kartu via WhatsApp"
+                            >
+                              <IconPhone size={14} />
+                            </a>
+                          ) : (
+                            <button
+                              type="button" className="btn-ghost btn-sm !px-2" disabled
+                              aria-label={`Kirim WhatsApp ${c.name} — nomor belum ada`}
+                              title="Nomor WhatsApp belum ada"
+                            >
+                              <IconPhone size={14} />
+                            </button>
+                          )}
                           <button
                             type="button" className="btn-quiet btn-sm !px-2" title="Salin teks WhatsApp"
                             aria-label={`Salin teks WhatsApp ${c.name}`} onClick={() => void copyWA(c)}
@@ -296,13 +306,19 @@ export default function ExamCards() {
                     <button type="button" className="btn-ghost btn-sm" disabled={busy === 'one-' + c.student_id} onClick={() => void downloadOne(c)}>
                       <IconDownload size={13} /> PDF
                     </button>
-                    <a
-                      className={`btn-ghost btn-sm ${c.phone ? '' : 'pointer-events-none opacity-50'}`}
-                      href={c.phone ? `https://wa.me/${waNumber(c.phone)}?text=${encodeURIComponent(c.whatsapp)}` : undefined}
-                      target="_blank" rel="noreferrer"
-                    >
-                      <IconPhone size={13} /> WhatsApp
-                    </a>
+                    {c.phone ? (
+                      <a
+                        className="btn-ghost btn-sm"
+                        href={`https://wa.me/${waNumber(c.phone)}?text=${encodeURIComponent(c.whatsapp)}`}
+                        target="_blank" rel="noreferrer"
+                      >
+                        <IconPhone size={13} /> WhatsApp
+                      </a>
+                    ) : (
+                      <button type="button" className="btn-ghost btn-sm" disabled title="Nomor WhatsApp belum ada">
+                        <IconPhone size={13} /> WhatsApp
+                      </button>
+                    )}
                     <button type="button" className="btn-quiet btn-sm" onClick={() => void copyWA(c)}>
                       <IconCopy size={13} /> Salin
                     </button>

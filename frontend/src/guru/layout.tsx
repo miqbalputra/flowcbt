@@ -13,12 +13,13 @@ import { logoutErrorDetail, logoutErrorMessage, type LogoutResult } from '@/lib/
 import { COPY } from '@/lib/messageCatalog'
 import { toast } from '@/components/toast'
 import { ThemeToggle } from '@/components/ThemeToggle'
+import { HelpButton } from '@/components/HelpPanel'
 import { Modal } from '@/components/modal'
 import { CommandPalette, useCommandPalette } from '@/components/CommandPalette'
 import {
   LogoMark, IconBank, IconChart2, IconClass, IconCredit, IconDashboard,
   IconDots, IconExam, IconLogout, IconSearch, IconSettings, IconShield, IconStudents,
-  IconChevronDown,
+  IconChevronDown, IconTrendUp,
 } from '@/components/icons'
 import { asDict, unwrap } from './types'
 
@@ -45,6 +46,7 @@ const NAV_GROUPS: { label: string; items: NavItem[] }[] = [
     items: [
       { to: '/reports', label: 'Laporan', Ico: IconChart2 },
       { to: '/cheating', label: 'Anti-Curang', Ico: IconShield },
+      { to: '/telemetry', label: 'Telemetri', Ico: IconTrendUp },
     ],
   },
   {
@@ -65,11 +67,12 @@ const MOBILE_NAV = [
   { to: '/exams', label: 'Ujian', Ico: IconExam },
   { to: '/reports', label: 'Laporan', Ico: IconChart2 },
 ]
-const MORE_KEYS = ['/classes', '/question-sets', '/cheating', '/billing', '/settings']
+const MORE_KEYS = ['/classes', '/question-sets', '/cheating', '/telemetry', '/billing', '/settings']
 
 function titleFor(pathname: string): string {
   const rules: [RegExp, string][] = [
     [/^\/cheating/, 'Anti-Curang'],
+    [/^\/telemetry/, 'Telemetri'],
     [/^\/dashboard/, 'Dashboard'],
     [/^\/classes/, 'Kelas'],
     [/^\/students\/[^/]+/, 'Profil Siswa'],
@@ -364,12 +367,13 @@ function Shell({ name, role, onLogout }: { name: string; role?: string; onLogout
               onClick={() => palette.setOpen(true)}
               className="btn-quiet flex h-11 min-w-11 items-center gap-2 !px-2.5 text-xs text-muted"
               title="Navigasi cepat (Ctrl+K)"
-              aria-label="Buka navigasi cepat halaman dan fitur (Ctrl+K)"
             >
-              <IconSearch size={15} />
+              <IconSearch size={15} aria-hidden />
               <span className="hidden lg:inline">Cari…</span>
               <kbd className="mono hidden rounded border border-border bg-canvas px-1 text-[10px] xl:inline">Ctrl K</kbd>
+              <span className="sr-only">Buka navigasi cepat halaman, fitur, dan bantuan</span>
             </button>
+            <HelpButton />
             <ThemeToggle />
             <button
               type="button"

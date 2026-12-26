@@ -1,6 +1,7 @@
 // Review — ringkasan dan final submit offline-first (FR-6.5/AC-4).
 // Status sukses hanya dibuat setelah flush/ACK dan penulisan status final durabel.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import { useNavigate, useParams } from 'react-router-dom'
 import { getAttempt, saveAttempt, getAnswers } from '../db'
 import { getServerAttempt, toEpochMs, normalizeQuestions } from '../lib/student-api'
@@ -21,6 +22,7 @@ import {
 export default function Review() {
   const { id = '' } = useParams()
   const nav = useNavigate()
+  const qc = useQueryClient()
   const [rec, setRec] = useState<AttemptRecord | null>(null)
   const [busy, setBusy] = useState(false)
   const [pending, setPending] = useState(getEngineState().pending)
@@ -58,6 +60,7 @@ export default function Review() {
       } else {
         toast(`Ujian sudah berakhir (${humanFinalStatus(outcome.record?.status)}); jawaban belum tercatat terkirim.`, 'warn')
       }
+      void qc.invalidateQueries({ queryKey: ['student'] })
       nav(`/s/attempt/${id}/done`, { replace: true })
       return true
     } catch (e) {

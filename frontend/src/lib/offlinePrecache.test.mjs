@@ -82,7 +82,7 @@ test('entry atau SiswaRoutes hilang menghentikan build daripada merusak offline 
   assert.throws(() => collectOfflinePrecacheFiles(noEntry), /entry|dependency/)
 })
 
-test('filter hanya membuang JS staf dan menormalkan URL manifest', () => {
+test('filter membuang JS staf, font, dan menormalkan URL manifest', () => {
   const allowed = new Set(['assets/index-entry.js', 'assets/SiswaRoutes-student.js'])
   const entries = [
     { url: 'assets/index-entry.js' },
@@ -96,24 +96,21 @@ test('filter hanya membuang JS staf dan menormalkan URL manifest', () => {
     'assets/index-entry.js',
     '/assets/SiswaRoutes-student.js',
     'assets/index-staff.css',
-    'assets/font.woff2',
     'index.html',
   ])
   assert.equal(filterOfflinePrecacheEntries(entries, undefined).length, entries.length)
   assert.equal(normalizePrecacheFile('/assets/index.js?rev=1'), 'assets/index.js')
 })
 
-test('subset font non-Latin dibuang dari precache, font Latin dipertahankan', () => {
+test('semua font dikeluarkan dari precache service worker (di-cache HTTP ber-hash)', () => {
   const entries = [
     { url: 'assets/inter-latin-wght-normal-abc.woff2' },
     { url: 'assets/jetbrains-mono-latin-wght-normal-def.woff2' },
     { url: 'assets/inter-cyrillic-wght-normal-ghi.woff2' },
-    { url: 'assets/inter-greek-ext-wght-normal-jkl.woff2' },
-    { url: 'assets/jetbrains-mono-vietnamese-wght-normal-mno.woff2' },
+    { url: 'assets/logo.svg' },
   ]
   assert.deepEqual(filterOfflinePrecacheEntries(entries, new Set()).map(entry => entry.url), [
-    'assets/inter-latin-wght-normal-abc.woff2',
-    'assets/jetbrains-mono-latin-wght-normal-def.woff2',
+    'assets/logo.svg',
   ])
 })
 

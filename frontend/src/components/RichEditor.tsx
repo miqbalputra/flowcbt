@@ -591,7 +591,6 @@ export function RichEditor({
       type="button"
       className={`rt-btn ${cls}`}
       title={hint}
-      aria-label={label}
       aria-pressed={isOn}
       disabled={disabled}
       onMouseDown={event => {
@@ -600,6 +599,7 @@ export function RichEditor({
       onClick={onPick}
     >
       {glyph}
+      <span className="sr-only"> {label}</span>
     </button>
   )
 

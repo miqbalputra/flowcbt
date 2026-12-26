@@ -9,7 +9,7 @@ import { send } from './rpc'
 import { toast } from '@/components/toast'
 import { ConfirmDialog, Modal } from '@/components/modal'
 import {
-  Callout, EmptyState, ErrorBox, LoadMore, PageHeader, Panel, ProgressBar, SearchBox,
+  Callout, EmptyState, ErrorBox, LoadMore, PageHeader, Panel, SearchBox,
   SkeletonRows, SortHeader, TableToolbar, sortRowsBy, type SortDir,
 } from './ui'
 import { IconCheck, IconCopy, IconDownload, IconPlus, IconStudents, IconUpload, IconWarn } from '@/components/icons'
@@ -17,6 +17,8 @@ import { asDict, asList, asDict as d, errCode, errMessage, GENDERS, qs, unwrap, 
 import { downloadFile, uploadFile } from '@/lib/upload'
 import { useCursorPagination } from './useCursorPagination'
 import { useAuth } from '@/stores/auth'
+import { trackEvent } from '@/lib/telemetry'
+import { buildImportCorrectionCsv, importPreviewStats, importRowProblem } from './studentImportUtils'
 import {
   clearStudentImportDraft, commitStudentImportAfterDraftSave, createStudentImportKey, getStudentImportStorage,
   loadStudentImportDraft, parseStudentImportCommitResponse, saveStudentImportDraft,
@@ -140,57 +142,99 @@ export default function Students() {
   const [moveOpen, setMoveOpen] = useState(false)
   const [moveTarget, setMoveTarget] = useState('')
   const [moveBusy, setMoveBusy] = useState(false)
-  const [moveProg, setMoveProg] = useState({ done: 0, total: 0, fail: 0 })
   const [delBatchOpen, setDelBatchOpen] = useState(false)
-  const [delProg, setDelProg] = useState({ done: 0, total: 0, fail: 0 })
+  type BatchFailure = { id: string; name: string; reason: string }
+  const [batchResult, setBatchResult] = useState<{
+    kind: 'move' | 'delete'; total: number; success: number; failures: BatchFailure[]; target?: string
+  } | null>(null)
+  const rowLabel = (id: string) => {
+    const row = rows.find(r => String(r.id ?? '') === id)
+    return String(row?.full_name ?? row?.name ?? id)
+  }
+
+  function batchIdempotencyKey(prefix: string): string {
+    try {
+      if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return `${prefix}-${crypto.randomUUID()}`
+    } catch { /* fallback di bawah */ }
+    return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+  }
+
+  function resultsToFailures(
+    ids: string[], labels: Record<string, string>, rawResults: Record<string, any>[],
+    fallbackReason: string,
+  ): { success: number; failures: BatchFailure[] } {
+    const byId = new Map(rawResults.map(item => [String(item.id ?? ''), item]))
+    const failures: BatchFailure[] = []
+    let success = 0
+    for (const id of ids) {
+      const result = byId.get(id)
+      if (result?.ok === true) success++
+      else failures.push({
+        id,
+        name: labels[id] ?? id,
+        reason: String(result?.error ?? fallbackReason),
+      })
+    }
+    return { success, failures }
+  }
 
   async function doMoveClass() {
     if (!moveTarget) { toast('Pilih kelas tujuan dulu', 'error'); return }
     const ids = [...selected]
+    const labels = Object.fromEntries(ids.map(id => [id, rowLabel(id)]))
+    const targetName = String(classOptions.find(c => String(c.id ?? '') === moveTarget)?.name ?? 'kelas tujuan')
+    setBatchResult(null)
     setMoveBusy(true)
-    setMoveProg({ done: 0, total: ids.length, fail: 0 })
-    let fail = 0
-    for (let i = 0; i < ids.length; i++) {
-      try {
-        await send(`/students/${ids[i]}`, { class_id: moveTarget }, 'PUT')
-      } catch {
-        fail++ // lanjutkan sisanya walau ada yang gagal
-      }
-      setMoveProg({ done: i + 1, total: ids.length, fail })
-      if ((i + 1) % 5 === 0) toast(`Memindahkan… ${i + 1}/${ids.length}`, 'info')
+    try {
+      const res = unwrap(await api('/students/batch/move-class', {
+        method: 'POST',
+        body: { ids, class_id: moveTarget },
+        headers: { 'Idempotency-Key': batchIdempotencyKey('move') },
+        timeoutMs: 60_000,
+      }))
+      const { success, failures } = resultsToFailures(ids, labels, asList(asDict(res).results), 'Gagal dipindahkan')
+      setMoveOpen(false)
+      setSelected(new Set())
+      setBatchResult({ kind: 'move', total: ids.length, success, failures, target: targetName })
+      if (failures.length === 0) toast(`${ids.length} siswa dipindahkan`, 'success')
+      else toast(`Selesai: ${success} berhasil, ${failures.length} gagal`, success === 0 ? 'error' : 'warn')
+      refresh()
+    } catch (err) {
+      toast(errMessage(err), 'error')
+    } finally {
+      setMoveBusy(false)
     }
-    setMoveBusy(false)
-    setMoveOpen(false)
-    setSelected(new Set())
-    if (fail === 0) toast(`${ids.length} siswa dipindahkan`, 'success')
-    else toast(`Selesai: ${ids.length - fail} berhasil, ${fail} gagal`, fail > 0 && ids.length - fail === 0 ? 'error' : 'warn')
-    refresh()
   }
 
   async function doBatchDelete() {
     const ids = [...selected]
+    const labels = Object.fromEntries(ids.map(id => [id, rowLabel(id)]))
+    setBatchResult(null)
     setBusy(true)
-    setDelProg({ done: 0, total: ids.length, fail: 0 })
-    let fail = 0
-    for (let i = 0; i < ids.length; i++) {
-      try {
-        await api(`/students/${ids[i]}`, { method: 'DELETE' })
-      } catch {
-        fail++
-      }
-      setDelProg({ done: i + 1, total: ids.length, fail })
-      if ((i + 1) % 5 === 0) toast(`Menghapus… ${i + 1}/${ids.length}`, 'info')
+    try {
+      const res = unwrap(await api('/students/batch/deactivate', {
+        method: 'POST',
+        body: { ids },
+        headers: { 'Idempotency-Key': batchIdempotencyKey('deactivate') },
+        timeoutMs: 60_000,
+      }))
+      const { success, failures } = resultsToFailures(ids, labels, asList(asDict(res).results), 'Gagal dinonaktifkan')
+      setDelBatchOpen(false)
+      setSelected(new Set())
+      setBatchResult({ kind: 'delete', total: ids.length, success, failures })
+      if (failures.length === 0) toast(`${ids.length} siswa dihapus`, 'success')
+      else toast(`Selesai: ${success} berhasil, ${failures.length} gagal`, success === 0 ? 'error' : 'warn')
+      refresh()
+    } catch (err) {
+      toast(errMessage(err), 'error')
+    } finally {
+      setBusy(false)
     }
-    setBusy(false)
-    setDelBatchOpen(false)
-    setSelected(new Set())
-    if (fail === 0) toast(`${ids.length} siswa dihapus`, 'success')
-    else toast(`Selesai: ${ids.length - fail} berhasil, ${fail} gagal`, fail > 0 && ids.length - fail === 0 ? 'error' : 'warn')
-    refresh()
   }
 
   function refresh() {
     void qc.invalidateQueries({ queryKey: ['students'] })
+    void qc.invalidateQueries({ queryKey: ['classes'] })
     void qc.invalidateQueries({ queryKey: ['dashboard'] })
   }
 
@@ -205,6 +249,7 @@ export default function Students() {
   const [importStorageWarning, setImportStorageWarning] = useState(false)
   const [quotaExceeded, setQuotaExceeded] = useState(false)
   const importLock = useRef(false)
+  const importStartedRef = useRef(0)
 
   // Simpan key, payload persis, dan kartu login per tenant+user sampai selesai/dibatalkan.
   useEffect(() => {
@@ -237,32 +282,47 @@ export default function Students() {
     return () => window.removeEventListener('beforeunload', onBeforeUnload)
   }, [importPending, importStorageWarning, step])
 
-  const rowProblem = (r: Record<string, any>): string => {
-    if (Array.isArray(r.errors) && r.errors.length) return r.errors.map((e: any) => (typeof e === 'string' ? e : String(e?.message ?? ''))).join('; ')
-    if (r.valid === false || r.ok === false) return String(r.message ?? r.error_message ?? 'Baris tidak valid')
-    if (!String(r.full_name ?? r.name ?? '').trim()) return 'Nama kosong'
-    const g = String(r.gender ?? '').trim().toUpperCase()
-    if (g !== 'L' && g !== 'P') return 'Jenis kelamin harus L atau P'
-    if (!String(r.class_name ?? r.class_id ?? '').trim()) return 'Kelas belum terisi'
-    if (Array.isArray(r.warnings) && r.warnings.length) return r.warnings.map((w: any) => String(typeof w === 'string' ? w : w?.message ?? '')).join('; ')
-    return ''
+  const rowProblem = (r: Record<string, any>): string => importRowProblem(r)
+
+  function downloadCorrection() {
+    if (!preview) return
+    const csv = buildImportCorrectionCsv(preview.rows)
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = 'koreksi_import_siswa.csv'
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    URL.revokeObjectURL(url)
+    toast('Berkas koreksi diunduh — perbaiki lalu unggah ulang', 'success')
   }
 
   async function onUploadFile(f: File | null) {
     if (!f) return
     setBusy(true)
+    importStartedRef.current = Date.now()
     try {
       const res = await uploadFile('/students/import/preview', f, undefined, 'staff')
       const d = asDict(res.data ?? res)
-      setPreview({ rows: asList(d.rows ?? d.data ?? d), summary: asDict(d.summary) })
+      const rows = asList(d.rows ?? d.data ?? d)
+      setPreview({ rows, summary: asDict(d.summary) })
       setImportKey(createStudentImportKey())
       setCommitRows(null)
       setCreatedLogins([])
       setImportCounts({ created: 0, skipped: 0 })
       setQuotaExceeded(false)
       setStep('preview')
+      trackEvent('funnel.student_import_started', {
+        props: { page: '/students', count: rows.length },
+        durationMs: Date.now() - importStartedRef.current,
+      })
     } catch (err) {
       if (errCode(err) === 'QUOTA_EXCEEDED') setQuotaExceeded(true)
+      trackEvent('funnel.student_import_started', {
+        outcome: 'error', errorCode: errCode(err), props: { page: '/students' },
+      })
       toast(errMessage(err), 'error')
     } finally {
       setBusy(false)
@@ -318,6 +378,9 @@ export default function Students() {
       // Key, preview, commitRows, dan logins lama sengaja dipertahankan untuk replay.
       setStep('preview')
       if (errCode(err) === 'QUOTA_EXCEEDED') setQuotaExceeded(true)
+      trackEvent('funnel.student_import_completed', {
+        outcome: 'error', errorCode: errCode(err), props: { page: '/students', count: validRows.length },
+      })
       toast(errMessage(err), 'error')
     } finally {
       importLock.current = false
@@ -337,6 +400,10 @@ export default function Students() {
     setCreatedLogins(result.logins)
     setImportCounts({ created: result.created, skipped: result.skipped })
     setStep('done')
+    trackEvent('funnel.student_import_completed', {
+      props: { page: '/students', count: result.created },
+      durationMs: importStartedRef.current ? Date.now() - importStartedRef.current : undefined,
+    })
     if (doneSaved) toast(`${result.created} siswa diimpor${result.skipped > 0 ? `, ${result.skipped} dilewati` : ''}`, 'success')
     else toast('Data siswa sudah masuk, tetapi kartu login belum tersimpan dengan aman di tab ini. Salin dan bagikan sekarang; jangan ulangi import.', 'warn', { duration: 0 })
     refresh()
@@ -490,8 +557,11 @@ export default function Students() {
   }
 
   const classOptions = classes.isError ? [] : classes.data ? classes.data.rows : []
-  const validCount = preview ? preview.rows.filter(r => !rowProblem(d(r))).length : 0
-  const problemCount = preview ? preview.rows.filter(r => !!rowProblem(d(r))).length : 0
+  const previewStats = preview
+    ? importPreviewStats(preview.rows)
+    : { total: 0, valid: 0, problems: 0, duplicates: 0 }
+  const validCount = previewStats.valid
+  const problemCount = previewStats.problems
   const commitCount = commitRows?.length ?? validCount
 
   const shown = sort
@@ -517,10 +587,10 @@ export default function Students() {
               <IconDownload size={14} /> {exportBusy ? 'Mengunduh…' : 'XLSX'}
             </button>
             <button type="button" className="btn-ghost btn-sm" onClick={() => setImportOpen(true)}>
-              <IconUpload size={14} /> {importKey ? (step === 'done' ? 'Kartu login' : 'Lanjutkan import') : 'Import'}
+              <IconUpload size={14} /> {importKey ? (step === 'done' ? 'Kartu login' : 'Lanjutkan import') : 'Impor banyak'}
             </button>
             <button type="button" className="btn-primary btn-sm" onClick={() => setEditing({ ...EMPTY })}>
-              <IconPlus size={14} /> Siswa
+              <IconPlus size={14} /> Tambah siswa
             </button>
           </>
         }
@@ -531,6 +601,32 @@ export default function Students() {
           <p>Jumlah siswa sudah mencapai batas paket Anda. Tingkatkan paket untuk menambah siswa.</p>
           <button type="button" className="btn-primary btn-sm mt-2" onClick={() => nav('/billing')}>
             Tingkatkan paket
+          </button>
+        </Callout>
+      )}
+
+      {batchResult && (
+        <Callout
+          tone={batchResult.failures.length > 0 ? 'warn' : 'success'}
+          title={batchResult.failures.length > 0 ? 'Sebagian aksi massal gagal' : 'Aksi massal selesai'}
+        >
+          <p className="text-sm">
+            {batchResult.kind === 'move' ? 'Pindah kelas' : 'Hapus'}:{' '}
+            <b className="mono">{batchResult.success}</b> berhasil dari <b className="mono">{batchResult.total}</b>
+            {batchResult.target ? ` ke ${batchResult.target}` : ''}
+            {batchResult.failures.length > 0 ? `, ${batchResult.failures.length} gagal:` : '.'}
+          </p>
+          {batchResult.failures.length > 0 && (
+            <ul className="mt-1.5 max-h-40 space-y-1 overflow-y-auto text-xs">
+              {batchResult.failures.map(item => (
+                <li key={item.id}>
+                  <b>{item.name}</b>: {item.reason}
+                </li>
+              ))}
+            </ul>
+          )}
+          <button type="button" className="btn-ghost btn-sm mt-2" onClick={() => setBatchResult(null)}>
+            Tutup ringkasan
           </button>
         </Callout>
       )}
@@ -601,7 +697,15 @@ export default function Students() {
           </div>
         ) : rows.length === 0 ? (
           <EmptyState icon={<IconStudents size={20} />} title="Belum ada siswa">
-            Tambahkan manual atau import dari file Excel.
+            <p>Tambahkan satu siswa secara manual, atau impor banyak siswa sekaligus dari file Excel/CSV.</p>
+            <div className="mt-3 flex flex-wrap justify-center gap-2">
+              <button type="button" className="btn-primary btn-sm" onClick={() => setEditing({ ...EMPTY })}>
+                <IconPlus size={14} /> Tambah satu siswa
+              </button>
+              <button type="button" className="btn-ghost btn-sm" onClick={() => setImportOpen(true)}>
+                <IconUpload size={14} /> Impor dari file
+              </button>
+            </div>
           </EmptyState>
         ) : (
           <div className="table-scroll">
@@ -870,12 +974,21 @@ export default function Students() {
               <span className="badge border border-border bg-canvas text-muted">Total <span className="mono font-bold text-text">{preview.rows.length}</span></span>
               <span className="badge border border-success-line bg-success-soft text-success">Siap <span className="mono font-bold">{validCount}</span></span>
               <span className="badge border border-danger-line bg-danger-soft text-danger">Error <span className="mono font-bold">{problemCount}</span></span>
+              {previewStats.duplicates > 0 && (
+                <span className="badge border border-warn-line bg-warn-soft text-warn">Duplikat <span className="mono font-bold">{previewStats.duplicates}</span></span>
+              )}
+              {problemCount > 0 && (
+                <button type="button" className="btn-ghost btn-sm ml-auto" onClick={downloadCorrection}>
+                  <IconDownload size={14} /> Unduh berkas koreksi
+                </button>
+              )}
             </div>
             <div className="max-h-64 overflow-y-auto rounded-md border border-border">
               <div className="table-scroll">
                 <table className="table-base responsive-table">
                   <thead>
                     <tr>
+                      <th scope="col" className="w-14 num">Baris</th>
                       <th scope="col">Nama</th>
                       <th scope="col" className="w-16">L/P</th>
                       <th scope="col">Kelas</th>
@@ -887,6 +1000,7 @@ export default function Students() {
                       const problem = rowProblem(d(r))
                       return (
                         <tr key={i} className={problem ? 'bg-danger-soft' : ''}>
+                          <td data-th="Baris" className="num text-xs text-muted">{String(r.line ?? i + 2)}</td>
                           <td data-th="Nama" className={problem ? 'text-danger' : 'font-medium'}>{String(r.full_name ?? r.name ?? '—')}</td>
                           <td data-th="L/P"><span className="mono">{String(r.gender ?? '—')}</span></td>
                           <td data-th="Kelas">{String(r.class_name ?? r.class ?? '—')}</td>
@@ -902,7 +1016,10 @@ export default function Students() {
                 </table>
               </div>
             </div>
-            <p className="hint">Kelas yang belum ada akan dibuat otomatis. Baris error merah tidak diimpor.</p>
+            <p className="hint">
+              Kelas yang belum ada akan dibuat otomatis. Baris error merah tidak diimpor; unduh berkas koreksi,
+              perbaiki barisnya, lalu unggah ulang file tersebut.
+            </p>
             {commitRows && (
               <p className="hint" role="status">
                 Data {commitRows.length} baris sudah tersimpan dan aman untuk dikirim ulang. Jangan unggah file baru setelah waktu habis; sistem akan mencegah data ganda saat pengiriman diulang.
@@ -1015,22 +1132,23 @@ export default function Students() {
           </select>
         </div>
         {moveBusy && (
-          <div className="space-y-1.5">
-            <ProgressBar value={moveProg.done} max={moveProg.total || 1} label="Progres pindah kelas" />
-            <p className="mono text-xs text-muted">
-              {moveProg.done}/{moveProg.total}{moveProg.fail > 0 ? ` · ${moveProg.fail} gagal` : ''}
-            </p>
-          </div>
+          <p role="status" className="text-xs text-muted">
+            Memproses <b className="mono text-text">{selected.size}</b> siswa dalam satu permintaan…
+          </p>
         )}
-        <p className="hint">Diproses satu per satu; bila sebagian gagal, sisanya tetap dilanjutkan.</p>
+        <p className="hint">
+          Pindahkan <b className="mono">{selected.size}</b> siswa
+          {moveTarget ? ` ke ${classOptions.find(c => String(c.id ?? '') === moveTarget)?.name ?? 'kelas tujuan'}` : ''}.
+          Diproses per kelompok aman dalam satu permintaan; hasil berhasil/gagal ditampilkan per siswa.
+        </p>
       </Modal>
 
       {/* konfirmasi batch: hapus */}
       <ConfirmDialog
         open={delBatchOpen}
         title={`Hapus ${selected.size} siswa?`}
-        message={busy && delProg.total > 0
-          ? `Menghapus… ${delProg.done}/${delProg.total}${delProg.fail > 0 ? ` · ${delProg.fail} gagal` : ''}`
+        message={busy && selected.size > 0
+          ? `Menonaktifkan ${selected.size} siswa dalam satu permintaan…`
           : `Hapus ${selected.size} siswa yang dipilih? Riwayat nilai mereka tetap tersimpan.`}
         danger
         busy={busy}

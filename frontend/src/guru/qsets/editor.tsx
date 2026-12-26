@@ -19,11 +19,17 @@ import {
   StatCard, StatusBadge,
 } from '../ui'
 import { QuestionPreview } from './preview'
+import { PublishPanel, QuestionTypeModal } from './editorParts'
+import {
+  changeQuestionType, duplicateQuestion, fromServerQuestion, infoProblem,
+  keyProblem, newQuestion, payloadProblem, questionPayload, strArr,
+} from './editorLogic'
 import {
   LETTERS, SCHOOL_LEVELS, QTYPES, asDict, asList, errMessage, fmtTime, qtypeIco, qtypeLabel,
   unwrap, type Dict, type QType,
 } from '../types'
 import { autoCapitalize, escapeHtml, htmlToText, renderInline, renderRich } from '@/lib/sanitize'
+import { trackEvent } from '@/lib/telemetry'
 import { RichEditor } from '@/components/RichEditor'
 import { RichContent } from '@/components/RichContent'
 import {
@@ -46,101 +52,6 @@ import {
 
 /** Estimasi waktu pengerjaan per tipe (menit) — informasi bantu guru. */
 const EST_MIN: Record<string, number> = { pg: 1.5, pg_kompleks: 2.5, menjodohkan: 2, isian: 1, uraian: 5 }
-
-let uid = 0
-function newQuestion(type: QType): Dict {
-  uid += 1
-  const base: Dict = { _uid: `q${uid}`, type, body: '', points: 1 }
-  if (type === 'pg') {
-    base.options = LETTERS.slice(0, 2).map(l => ({ label: l, text: '' }))
-    base.key = ''
-    base.shuffle_options = false
-  } else if (type === 'pg_kompleks') {
-    base.options = LETTERS.slice(0, 2).map(l => ({ label: l, text: '' }))
-    base.correct = [] as string[]
-    base.scoring = 'all'
-    base.shuffle_options = false
-  } else if (type === 'menjodohkan') {
-    base.pairs = [{ left: '', right: '' }, { left: '', right: '' }]
-    base.scoring = 'all'
-  } else if (type === 'isian') {
-    base.keys = ['']
-  } else {
-    base.rubric = ''
-  }
-  return base
-}
-
-// Backend memakai tipe kanonik (mcq, mcq_complex, matching, short_answer, essay)
-// dan menyimpan kunci pada answer_key. Editor memakai nama ramah (pg, isian, …).
-const FROM_SERVER: Record<string, QType> = {
-  mcq: 'pg',
-  mcq_complex: 'pg_kompleks',
-  matching: 'menjodohkan',
-  short_answer: 'isian',
-  essay: 'uraian',
-  pg: 'pg',
-  pg_kompleks: 'pg_kompleks',
-  menjodohkan: 'menjodohkan',
-  isian: 'isian',
-  uraian: 'uraian',
-}
-const TO_SERVER: Record<string, string> = {
-  pg: 'mcq',
-  pg_kompleks: 'mcq_complex',
-  menjodohkan: 'matching',
-  isian: 'short_answer',
-  uraian: 'essay',
-}
-
-/** Array skalar (string/angka) → string; objek {value|text|label} juga didukung. */
-function strArr(v: unknown): string[] {
-  if (!Array.isArray(v)) return []
-  return v
-    .map(x => {
-      if (typeof x === 'string' || typeof x === 'number') return String(x)
-      const o = asDict(x)
-      return String(o.value ?? o.text ?? o.label ?? o.id ?? '')
-    })
-    .filter(Boolean)
-}
-
-/** Normalisasi soal dari API ke bentuk editor (options/key/pairs/keys/rubric). */
-function fromServerQuestion(raw: Dict): Dict {
-  const q = { ...raw }
-  const type = FROM_SERVER[String(q.type ?? '')] ?? 'pg'
-  const key = asDict(q.answer_key)
-  q.type = type
-  // wacana: backend memakai stimulus_id; editor membaca keduanya (aman)
-  const sid = String(q.stimulus_id ?? q.stimuli_id ?? '')
-  if (sid) {
-    q.stimulus_id = sid
-    q.stimuli_id = sid
-  }
-  // Badan soal masuk kotak berformat: teks lama tanpa tag dirapikan jadi
-  // paragraf/daftar sungguhan, HTML lama disanitasi (allowlist) — tanpa tag terlihat.
-  q.body = renderRich(String(q.body ?? ''))
-  q.explanation = htmlToText(String(q.explanation ?? ''))
-  if (type === 'pg' || type === 'pg_kompleks') {
-    q.options = asList(q.options).map((o, i) => ({
-      label: String(o.label ?? o.id ?? LETTERS[i] ?? ''),
-      text: htmlToText(String(o.text ?? '')),
-    }))
-    q.shuffle_options = Boolean(q.shuffle_options)
-  }
-  if (type === 'pg') q.key = String(key.correct ?? q.key ?? '')
-  if (type === 'pg_kompleks') {
-    q.correct = strArr(key.correct ?? q.correct)
-    q.scoring = String(q.scoring_mode ?? '') === 'partial' ? 'partial' : 'all'
-  }
-  if (type === 'menjodohkan') {
-    q.pairs = asList(key.pairs ?? q.pairs).map(p => ({ left: htmlToText(String(p.left ?? '')), right: htmlToText(String(p.right ?? '')) }))
-    q.scoring = String(q.scoring_mode ?? '') === 'partial' ? 'partial' : 'all'
-  }
-  if (type === 'isian') q.keys = strArr(key.answers ?? q.keys).map(htmlToText)
-  if (type === 'uraian') q.rubric = htmlToText(String(key.rubric ?? q.rubric ?? ''))
-  return q
-}
 
 export default function QsetEditor() {
   const { id } = useParams()
@@ -165,6 +76,7 @@ export default function QsetEditor() {
   // status simpan: tanda "belum disimpan" + waktu simpan terakhir (enterprise)
   const [savedAt, setSavedAt] = useState<Date | null>(null)
   const [dirty, setDirty] = useState(false)
+  const [saveError, setSaveError] = useState('')
   const sigRef = useRef('')
   const savedSigRef = useRef<string | null>(null)
   // kartu soal yang sedang ditonjolkan dari daftar masalah
@@ -261,27 +173,7 @@ export default function QsetEditor() {
   /** Ganti tipe soal di kartu (dropdown gaya Google Form).
    *  Teks, poin, pembahasan, wacana, dan opsi PG dipertahankan. */
   function changeType(i: number, type: QType) {
-    setQuestions(qs =>
-      qs.map((q, j) => {
-        if (j !== i || String(q.type) === type) return q
-        const prevType = String(q.type)
-        const next: Dict = newQuestion(type)
-        const keep: Dict = {
-          _uid: q._uid,
-          type,
-          body: q.body ?? '',
-          points: q.points ?? 1,
-          explanation: q.explanation ?? '',
-        }
-        if (q.stimulus_id ?? q.stimuli_id) keep.stimulus_id = q.stimulus_id ?? q.stimuli_id
-        if (typeof q.id === 'string' && q.id) keep.id = q.id
-        const wasPg = prevType === 'pg' || prevType === 'pg_kompleks'
-        if (wasPg && (type === 'pg' || type === 'pg_kompleks') && asList(q.options).length) {
-          keep.options = asList(q.options)
-        }
-        return { ...next, ...keep }
-      }),
-    )
+    setQuestions(qs => qs.map((q, j) => (j === i ? changeQuestionType(asDict(q), type) : q)))
   }
 
   /** Tonjolkan kartu soal bermasalah: gulir + sorot ring biru sesaat. */
@@ -311,8 +203,7 @@ export default function QsetEditor() {
     })
   }
   function dupQuestion(i: number) {
-    uid += 1
-    setQuestions(qs => [...qs.slice(0, i + 1), { ...qs[i], _uid: `q${uid}`, id: undefined }, ...qs.slice(i + 1)])
+    setQuestions(qs => [...qs.slice(0, i + 1), duplicateQuestion(asDict(qs[i])), ...qs.slice(i + 1)])
   }
 
   async function addStimulus() {
@@ -346,83 +237,6 @@ export default function QsetEditor() {
 
   const published = loadedStatus === 'published' && !isNew
 
-  // payload soal sesuai kontrak endpoint /question-sets/{id}/questions & /questions/{id}
-  /** Opsi terisi saja (baris kosong diabaikan seperti Google Form) + label A-E
-   *  dirapatkan. Mengembalikan peta label lama → label baru untuk kunci. */
-  function compactOptions(q: Dict): { options: { id: string; text: string }[]; relabel: Record<string, string> } {
-    const raw = asList(q.options).map((o, i) => ({
-      id: String(o.label ?? LETTERS[i] ?? ''),
-      text: String(o.text ?? '').trim(),
-    }))
-    const kept = raw.filter(o => o.text)
-    const relabel: Record<string, string> = {}
-    const options = kept.map((o, i) => {
-      const id = LETTERS[i] ?? o.id
-      relabel[o.id] = id
-      return { id, text: o.text }
-    })
-    return { options, relabel }
-  }
-
-  function questionPayload(q: Dict): Dict {
-    const type = String(q.type ?? 'pg')
-    const key: Dict = {}
-    const payload: Dict = {
-      type: TO_SERVER[type] ?? 'mcq',
-      body: String(q.body ?? ''),
-      points: Number(q.points) || 1,
-      explanation: String(q.explanation ?? ''),
-    }
-    if (q.stimulus_id ?? q.stimuli_id) payload.stimulus_id = String(q.stimulus_id ?? q.stimuli_id)
-    if (type === 'pg' || type === 'pg_kompleks') {
-      const { options, relabel } = compactOptions(q)
-      payload.options = options
-      payload.shuffle_options = Boolean(q.shuffle_options)
-      if (type === 'pg') key.correct = relabel[String(q.key ?? '')] ?? ''
-      else key.correct = strArr(q.correct).map(l => relabel[l]).filter(Boolean)
-    }
-    if (type === 'menjodohkan') {
-      const pairs = asList(q.pairs)
-        .map(pr => ({ left: String(pr.left ?? '').trim(), right: String(pr.right ?? '').trim() }))
-        .filter(pr => pr.left && pr.right)
-      key.pairs = pairs
-      payload.options = {
-        left: pairs.map(pr => pr.left),
-        right: pairs.map(pr => pr.right),
-      }
-    }
-    if (type === 'isian') key.answers = strArr(q.keys).map(v => v.trim()).filter(Boolean)
-    if (type === 'uraian') key.rubric = String(q.rubric ?? '')
-    payload.answer_key = key
-    payload.scoring_mode = type === 'pg_kompleks' || type === 'menjodohkan'
-      ? (String(q.scoring ?? 'all') === 'partial' ? 'partial' : 'all_or_nothing')
-      : 'all_or_nothing'
-    if (typeof q.id === 'string' && q.id) payload.id = q.id
-    return payload
-  }
-
-  /** Pesan ramah sebelum kirim ke server: cegah 400 VALIDATION mentah.
-   *  Aturan mengikuti validasi backend (2–5 opsi, kunci wajib, ≥2 pasangan). */
-  function payloadProblem(q: Dict, index: number): string {
-    const n = index + 1
-    const type = String(q.type ?? 'pg')
-    if (!htmlToText(String(q.body ?? '')).trim()) return `Soal ${n}: teks soal masih kosong.`
-    if (type === 'pg' || type === 'pg_kompleks') {
-      const filled = asList(q.options).filter(o => String(o.text ?? '').trim()).length
-      if (filled < 2) return `Soal ${n}: isi minimal 2 pilihan jawaban.`
-      if (type === 'pg' && !String(q.key ?? '')) return `Soal ${n}: pilih kunci jawaban (klik bulatan di kiri opsi).`
-      if (type === 'pg_kompleks' && strArr(q.correct).length === 0) return `Soal ${n}: centang minimal satu jawaban benar.`
-    }
-    if (type === 'menjodohkan') {
-      const pairs = asList(q.pairs).filter(pr => String(pr.left ?? '').trim() && String(pr.right ?? '').trim())
-      if (pairs.length < 2) return `Soal ${n}: isi minimal 2 pasangan (kiri dan kanan).`
-    }
-    if (type === 'isian' && strArr(q.keys).filter(k => k.trim()).length === 0) {
-      return `Soal ${n}: isi minimal satu kunci jawaban.`
-    }
-    return ''
-  }
-
   /* ------------------------------------------------------------------
      Bantuan teks: kapital otomatis untuk isian satu baris (opsi, pasangan,
      rubrik, pembahasan). Kotak teks soal sendiri berformat (RichEditor).
@@ -444,26 +258,11 @@ export default function QsetEditor() {
     try { el.setSelectionRange(start, end) } catch { /* input tanpa seleksi */ }
   }
 
-  // validasi FR-4.7 sebelum publish: tiap soal punya kunci & poin
-  function keyProblem(q: Dict): string {
-    if (!htmlToText(String(q.body ?? '')).trim()) return 'Teks soal masih kosong'
-    if (q.type === 'pg' && !String(q.key ?? '')) return 'Kunci jawaban PG belum dipilih'
-    if (q.type === 'pg_kompleks' && strArr(q.correct).length === 0) return 'Minimal satu kunci PG kompleks'
-    if (q.type === 'menjodohkan' && asList(q.pairs).filter(p => String(p.left ?? '').trim() && String(p.right ?? '').trim()).length < 1)
-      return 'Minimal satu pasangan lengkap (kiri & kanan)'
-    if (q.type === 'isian' && strArr(q.keys).length === 0) return 'Minimal satu kunci isian'
-    return ''
-  }
-
-  function infoProblem(): string {
-    if (!String(info.title ?? '').trim()) return 'Judul paket wajib diisi'
-    if (!String(info.subject_name ?? '').trim()) return 'Mata pelajaran wajib diisi'
-    return ''
-  }
+  // validasi publish memakai keyProblem/infoProblem dari editorLogic (teruji unit).
 
   const save = useMutation({
     mutationFn: async ({ publish }: { publish?: boolean } = {}) => {
-      const infoErr = infoProblem()
+      const infoErr = infoProblem(asDict(info))
       if (infoErr) throw new Error(infoErr)
       const meta = {
         subject_name: String(info.subject_name ?? '').trim(),
@@ -502,17 +301,24 @@ export default function QsetEditor() {
       }
       return setId
     },
+    onMutate: () => { setSaveError('') },
     onSuccess: (setId, vars) => {
       // signature form sekarang = tersimpan (hapus tanda "belum disimpan")
       savedSigRef.current = sigRef.current
       setDirty(false)
+      setSaveError('')
       setSavedAt(new Date())
       toast(vars?.publish ? 'Paket soal dipublish' : 'Draft tersimpan', 'success')
+      if (isNew) trackEvent('funnel.question_set_created', { props: { page: '/question-sets/new/edit' } })
       void qc.invalidateQueries({ queryKey: ['question-sets'] })
       void qc.invalidateQueries({ queryKey: ['question-set', setId] })
       if (isNew) nav(`/question-sets/${setId}/edit`, { replace: true })
     },
-    onError: e => toast(errMessage(e), 'error'),
+    onError: e => {
+      const msg = errMessage(e)
+      setSaveError(msg)
+      toast(msg, 'error')
+    },
   })
 
   async function unpublish() {
@@ -575,7 +381,7 @@ export default function QsetEditor() {
   const readyCount = questions.length - problemList.length
   const totalPoints = questions.reduce((n, q) => n + (Number(q.points) || 1), 0)
   const estMinutes = Math.round(questions.reduce((n, q) => n + (EST_MIN[String(q.type)] ?? 2), 0))
-  const infoWarning = infoProblem()
+  const infoWarning = infoProblem(asDict(info))
 
   return (
     <div className="space-y-4">
@@ -586,13 +392,17 @@ export default function QsetEditor() {
         icon={<IconBank size={18} />}
         action={
           <>
-            {dirty ? (
+            {saveError ? (
+              <span className="dirty-dot" role="alert" title={saveError}>
+                <IconWarn size={11} /> Gagal menyimpan — coba lagi
+              </span>
+            ) : dirty ? (
               <span className="dirty-dot" role="status">
                 <IconWarn size={11} /> Belum disimpan
               </span>
             ) : savedAt ? (
               <span className="qsaved">
-                <IconCheck size={12} /> Tersimpan {fmtTime(savedAt)} WIB
+                <IconCheck size={12} /> Semua perubahan tersimpan {fmtTime(savedAt)} WIB
               </span>
             ) : null}
             {!isNew && (
@@ -758,74 +568,19 @@ export default function QsetEditor() {
 
         {/* ---- kolom kanan: publikasi + komposisi ---- */}
         <div className="min-w-0 space-y-4">
-          <Panel title="Publikasi" icon={<IconCheck size={15} />}>
-            <div className="space-y-3">
-              <div>
-                <div className="mb-1 flex items-center justify-between gap-2 text-xs">
-                  <span className="text-muted">Kelengkapan soal</span>
-                  <span className="mono font-semibold">{readyCount}/{questions.length}</span>
-                </div>
-                <ProgressBar
-                  value={readyCount}
-                  max={Math.max(1, questions.length)}
-                  tone={questions.length > 0 && problemList.length === 0 ? 'success' : 'warn'}
-                  label="Kelengkapan soal"
-                />
-                <p className="hint mt-1">Soal dihitung lengkap bila teks dan kunci jawabannya terisi.</p>
-              </div>
-
-              {infoWarning && (
-                <Callout tone="warn" title="Info paket belum lengkap">{infoWarning}</Callout>
-              )}
-
-              {problemList.length > 0 ? (
-                <Callout tone="warn" title={`${problemList.length} soal belum siap terbit`}>
-                  <ul className="mt-1 space-y-0.5">
-                    {problemList.slice(0, 5).map(p => (
-                      <li key={p.no}>
-                        <button
-                          type="button"
-                          className="text-left font-semibold underline decoration-primary/40 underline-offset-2 hover:!text-primary"
-                          onClick={() => jumpTo(p.no)}
-                        >
-                          <span className="mono">#{p.no}</span> {p.message}
-                        </button>
-                      </li>
-                    ))}
-                    {problemList.length > 5 && (
-                      <li className="text-muted">dan {problemList.length - 5} soal lainnya…</li>
-                    )}
-                  </ul>
-                </Callout>
-              ) : questions.length > 0 ? (
-                <Callout tone="success" title="Siap diterbitkan">Semua soal sudah punya teks dan kunci jawaban.</Callout>
-              ) : (
-                <Callout tone="info" title="Belum ada soal">Tambahkan minimal satu soal sebelum menerbitkan paket.</Callout>
-              )}
-
-              <div className="space-y-2">
-                <button
-                  type="button" className="btn-ghost btn-block" disabled={busy || detail.isLoading}
-                  onClick={() => save.mutate({})}
-                >
-                  {busy ? 'Menyimpan…' : 'Simpan Draft'}
-                </button>
-                {published ? (
-                  <button type="button" className="btn-ghost btn-block" disabled={busy} onClick={() => void unpublish()}>
-                    Tarik Terbit
-                  </button>
-                ) : (
-                  <button
-                    type="button" className="btn-primary btn-block" disabled={busy || detail.isLoading}
-                    onClick={() => save.mutate({ publish: true })}
-                  >
-                    Publish
-                  </button>
-                )}
-                <p className="hint">Draft bisa disimpan kapan saja; publish memerlukan kunci jawaban lengkap.</p>
-              </div>
-            </div>
-          </Panel>
+          <PublishPanel
+            infoWarning={infoWarning}
+            problemList={problemList}
+            questionsCount={questions.length}
+            readyCount={readyCount}
+            busy={busy}
+            loading={detail.isLoading}
+            published={published}
+            onJump={jumpTo}
+            onSave={() => save.mutate({})}
+            onPublish={() => save.mutate({ publish: true })}
+            onUnpublish={() => void unpublish()}
+          />
 
           <Panel title="Komposisi tipe soal" icon={<IconClipboard size={15} />}>
             <ul className="space-y-1.5">
@@ -1240,7 +995,7 @@ export default function QsetEditor() {
         {questions.length === 0 ? (
           <div className="panel">
             <EmptyState icon={<IconClipboard size={20} />} title="Belum ada soal">
-              {'Klik "Tambah Soal" — pilih salah satu dari 5 tipe soal AKM.'}
+              Klik “Tambah Soal” — pilih tipe, isi soal, pratinjau tampilan siswa, lalu simpan.
             </EmptyState>
           </div>
         ) : (
@@ -1250,23 +1005,12 @@ export default function QsetEditor() {
         )}
       </div>
 
-      {/* modal tambah soal (pilih tipe) */}
-      <Modal open={addOpen} onClose={() => setAddOpen(false)} title="Tambah soal — pilih tipe">
-        <div className="grid grid-cols-1 gap-2">
-          {QTYPES.map(t => (
-            <button
-              key={t.value} type="button"
-              className="flex min-h-11 items-center gap-2.5 rounded-md border border-border bg-surface px-3 text-left text-sm transition-colors hover:border-primary hover:bg-primary-soft"
-              onClick={() => { setAddOpen(false); setQuestions(qs => [...qs, newQuestion(t.value)]) }}
-            >
-              <span aria-hidden className="flex h-7 w-7 shrink-0 items-center justify-center rounded border border-border bg-canvas text-primary">
-                <t.ico size={15} />
-              </span>
-              <span className="font-semibold">{t.label}</span>
-            </button>
-          ))}
-        </div>
-      </Modal>
+      {/* modal tambah soal (pilih tipe + contoh singkat) */}
+      <QuestionTypeModal
+        open={addOpen}
+        onClose={() => setAddOpen(false)}
+        onPick={type => { setAddOpen(false); setQuestions(qs => [...qs, newQuestion(type)]) }}
+      />
 
       {/* modal wacana baru */}
       <Modal

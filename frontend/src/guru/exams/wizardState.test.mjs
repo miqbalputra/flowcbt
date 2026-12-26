@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { fmtDateTime, toWibInput, wibInputToIso } from '../time.ts'
+import { fmtDateTime, fmtDateTimeLong, toWibInput, wibInputToIso } from '../time.ts'
 import {
   applyExamTemplate,
   emptyWizardState,
@@ -35,6 +35,11 @@ test('datetime-local WIB konversi dua arah dan tidak memakai zona perangkat', ()
   assert.equal(toWibInput(iso), '2026-11-22T18:00')
   assert.equal(fmtDateTime('2026-11-22T18:00'), fmtDateTime(iso))
   assert.match(fmtDateTime(iso), /18[.:]00/)
+  const long = fmtDateTimeLong(iso)
+  // 22 Nov 2026 jatuh pada hari Minggu.
+  assert.match(long, /Minggu/)
+  assert.match(long, /22 Nov 2026/)
+  assert.match(long, /18[.:]00 WIB/)
   assert.equal(wibInputToIso('2026-02-30T10:00'), undefined)
   assert.equal(wibInputToIso('2026-11-22T25:00'), undefined)
 })

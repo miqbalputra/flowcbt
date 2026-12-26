@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -324,8 +325,10 @@ func (m *Module) getStudent(w http.ResponseWriter, r *http.Request) {
 	httpx.OK(w, map[string]any{"data": out})
 }
 
-// GET /students?class_id=&q=&guest=&limit=30&cursor=0
+// GET /students?class_id=&q=&guest=&limit=30&cursor=<keyset>
 // guest: "true" -> hanya tamu, "" / "false" -> sembunyikan tamu, "all" -> semua.
+// Cursor baru berupa keyset (name, id) yang terikat filter. Cursor angka lama
+// tetap diterima sebagai offset demi kompatibilitas klien lama.
 func (m *Module) listStudents(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	tenantID := ctxinfo.TenantID(ctx)
@@ -349,7 +352,22 @@ func (m *Module) listStudents(w http.ResponseWriter, r *http.Request) {
 	}
 
 	limit := parseIntDefault(q.Get("limit"), 30, 1, 200)
-	cursor := parseIntDefault(q.Get("cursor"), 0, 0, 1_000_000_000)
+	rawCursor := strings.TrimSpace(q.Get("cursor"))
+	legacyOffset := 0
+	useLegacyOffset := false
+	cursorName, cursorID := "", ""
+	if rawCursor != "" {
+		if offset, err := strconv.Atoi(rawCursor); err == nil && offset >= 0 {
+			useLegacyOffset = true
+			legacyOffset = offset
+		} else {
+			cursorName, cursorID, err = decodeStudentCursor(rawCursor, classID, search, guestParam)
+			if err != nil {
+				httpx.Error(w, err)
+				return
+			}
+		}
+	}
 
 	where := " WHERE s.merged_into_id IS NULL"
 	args := []any{}
@@ -377,8 +395,18 @@ func (m *Module) listStudents(w http.ResponseWriter, r *http.Request) {
 		args = append(args, access.idList())
 		where += " AND s.class_id::text = ANY($" + itoa(len(args)) + "::text[])"
 	}
-	args = append(args, limit, cursor)
-	where += " ORDER BY s.name, s.id LIMIT $" + itoa(len(args)-1) + " OFFSET $" + itoa(len(args))
+	if cursorID != "" {
+		args = append(args, cursorName, cursorID)
+		where += fmt.Sprintf(" AND (s.name, s.id) > ($%d, $%d::uuid)", len(args)-1, len(args))
+	}
+	if useLegacyOffset {
+		args = append(args, limit, legacyOffset)
+		where += " ORDER BY s.name, s.id LIMIT $" + itoa(len(args)-1) + " OFFSET $" + itoa(len(args))
+	} else {
+		// limit+1 untuk mengetahui apakah masih ada halaman berikutnya.
+		args = append(args, limit+1)
+		where += " ORDER BY s.name, s.id LIMIT $" + itoa(len(args))
+	}
 
 	items := []*studentRow{}
 	err = m.a.DB.WithTenant(ctx, tenantID, func(tx pgx.Tx) error {
@@ -401,9 +429,20 @@ func (m *Module) listStudents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp := map[string]any{"data": items}
-	if len(items) == limit {
-		next := cursor + len(items)
-		resp["next_cursor"] = next
+	if useLegacyOffset {
+		if len(items) == limit {
+			resp["next_cursor"] = legacyOffset + len(items)
+		}
+	} else {
+		hasMore := len(items) > limit
+		if hasMore {
+			items = items[:limit]
+			resp["data"] = items
+		}
+		if hasMore && len(items) > 0 {
+			last := items[len(items)-1]
+			resp["next_cursor"] = encodeStudentCursor(last.Name, last.ID, classID, search, guestParam)
+		}
 	}
 	httpx.OK(w, resp)
 }

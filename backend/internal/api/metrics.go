@@ -13,6 +13,7 @@ import (
 
 	"flowcbt/backend/internal/app"
 	"flowcbt/backend/internal/db"
+	"flowcbt/backend/internal/reports"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -194,6 +195,7 @@ func metricsHandler(metrics *httpMetrics, token string, a *app.App) http.Handler
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(metrics.render()))
+		_, _ = w.Write([]byte(reports.RenderMetrics()))
 		if a != nil && a.DB != nil {
 			_, _ = w.Write([]byte(renderPoolMetrics(a)))
 		}
