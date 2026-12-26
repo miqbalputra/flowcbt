@@ -713,13 +713,15 @@ export default function Students() {
               <thead>
                 <tr>
                   <th scope="col" className="w-10">
-                    <input
-                      ref={headCheckRef}
-                      type="checkbox"
-                      aria-label="Pilih semua siswa yang dimuat"
-                      checked={allSelected}
-                      onChange={toggleAllRows}
-                    />
+                    <label className="check-hit">
+                      <input
+                        ref={headCheckRef}
+                        type="checkbox"
+                        aria-label="Pilih semua siswa yang dimuat"
+                        checked={allSelected}
+                        onChange={toggleAllRows}
+                      />
+                    </label>
                   </th>
                   <th scope="col" aria-sort={sort?.key === 'name' ? (sort.dir === 'asc' ? 'ascending' : 'descending') : undefined}>
                     <SortHeader label="Nama" active={sort?.key === 'name'} dir={sort?.dir ?? 'asc'} onClick={() => toggleSort('name')} />
@@ -739,12 +741,14 @@ export default function Students() {
                   return (
                     <tr key={r.id ?? i}>
                       <td data-th="Pilih" className="w-10">
-                        <input
-                          type="checkbox"
-                          aria-label={`Pilih ${name}`}
-                          checked={selected.has(id)}
-                          onChange={() => toggleRow(id)}
-                        />
+                        <label className="check-hit">
+                          <input
+                            type="checkbox"
+                            aria-label={`Pilih ${name}`}
+                            checked={selected.has(id)}
+                            onChange={() => toggleRow(id)}
+                          />
+                        </label>
                       </td>
                       <td data-th="Nama">
                         <button

@@ -25,8 +25,17 @@ async function scanPage(page, tag) {
     for (const el of document.querySelectorAll('a[href],button,input,select,textarea,[role="button"],[role="tab"],[role="option"],[role="link"]')) {
       const s = getComputedStyle(el)
       if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') continue
-      const r = el.getBoundingClientRect()
+      let r = el.getBoundingClientRect()
       if (r.width === 0 || r.height === 0) continue
+      // Kotak centang/radio visual boleh kecil; area klik efektifnya adalah
+      // label pembungkus (min 44px) yang memang mengaktifkan input tersebut.
+      if (el.matches('input[type="checkbox"], input[type="radio"]')) {
+        const wrapper = el.closest('label')
+        if (wrapper) {
+          const wr = wrapper.getBoundingClientRect()
+          if (wr.width >= r.width && wr.height >= r.height) r = wr
+        }
+      }
       const label = (el.getAttribute('aria-label') || el.textContent || el.id || el.tagName).trim().slice(0, 40)
       if (r.width < 24 || r.height < 24) small.push(`${label} ${Math.round(r.width)}x${Math.round(r.height)}`)
     }

@@ -757,10 +757,12 @@ export default function QsetEditor() {
                       const active = String(question.key ?? '') === String(o.label)
                       return (
                         <div key={String(o.label ?? oi)} className="gf-opt">
-                          <input
-                            type="radio" className="shrink-0" aria-label={`Jadikan ${o.label} kunci jawaban`}
-                            checked={active} onChange={() => patchQuestion(qi, { key: o.label })}
-                          />
+                          <label className="gf-opt-key">
+                            <input
+                              type="radio" aria-label={`Jadikan ${o.label} kunci jawaban`}
+                              checked={active} onChange={() => patchQuestion(qi, { key: o.label })}
+                            />
+                          </label>
                           <input
                             type="text" className="gf-line" aria-label={`Teks pilihan ${o.label}`}
                             value={String(o.text ?? '')} placeholder={`Pilihan ${oi + 1}`}
@@ -801,16 +803,18 @@ export default function QsetEditor() {
                       const active = strArr(question.correct).includes(String(o.label))
                       return (
                         <div key={String(o.label ?? oi)} className="gf-opt">
-                          <input
-                            type="checkbox" className="shrink-0" aria-label={`Jadikan ${o.label} kunci jawaban`}
-                            checked={active}
-                            onChange={e => {
-                              const cur = strArr(question.correct)
-                              patchQuestion(qi, {
-                                correct: e.target.checked ? [...cur, String(o.label)] : cur.filter(l => l !== o.label),
-                              })
-                            }}
-                          />
+                          <label className="gf-opt-key">
+                            <input
+                              type="checkbox" aria-label={`Jadikan ${o.label} kunci jawaban`}
+                              checked={active}
+                              onChange={e => {
+                                const cur = strArr(question.correct)
+                                patchQuestion(qi, {
+                                  correct: e.target.checked ? [...cur, String(o.label)] : cur.filter(l => l !== o.label),
+                                })
+                              }}
+                            />
+                          </label>
                           <input
                             type="text" className="gf-line" aria-label={`Teks pilihan ${o.label}`}
                             value={String(o.text ?? '')} placeholder={`Pilihan ${oi + 1}`}

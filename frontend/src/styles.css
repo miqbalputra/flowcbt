@@ -439,12 +439,32 @@ select.input { padding-right: 2rem; }
 
 input[type="checkbox"], input[type="radio"] {
   accent-color: var(--c-primary-bg);
-  width: 1.5rem;
-  height: 1.5rem;
-  min-width: 44px;
-  min-height: 44px;
+  width: 1.125rem;
+  height: 1.125rem;
+  min-width: 0;
+  min-height: 0;
+  margin: 0;
   flex-shrink: 0;
+  cursor: pointer;
 }
+/* Area sentuh 44px untuk kontrol pilihan tetap ada di label pembungkus;
+   kotak/bulatan visualnya sendiri dibuat proporsional (18px). */
+.check-hit,
+.gf-opt-key {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  flex-shrink: 0;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background-color 0.12s;
+}
+.check-hit:hover,
+.gf-opt-key:hover { background: var(--c-canvas); }
+.check-hit:focus-within,
+.gf-opt-key:focus-within { outline: 2px solid var(--c-primary); outline-offset: -2px; }
 
 /* Target sentuh minimal 44px sesuai CONVENTIONS.md. */
 button, [role="button"], [role="tab"], [role="option"] { min-height: 44px; min-width: 44px; }
@@ -774,7 +794,16 @@ td a:not([class*="btn"]), a.lnk, a.auth-label {
 .gf-type select:hover { background: var(--c-canvas); }
 
 /* baris opsi: bulat/kotak centang + teks bergaris bawah */
-.gf-opt { display: flex; align-items: center; gap: 0.5rem; min-height: 44px; }
+.gf-opt {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  min-height: 44px;
+  padding: 0 0.25rem;
+  border-radius: 6px;
+  transition: background-color 0.12s;
+}
+.gf-opt:hover, .gf-opt:focus-within { background: color-mix(in oklab, var(--c-canvas) 70%, transparent); }
 .gf-opt-del { opacity: 0; transition: opacity 0.12s; }
 .gf-opt:hover .gf-opt-del, .gf-opt:focus-within .gf-opt-del { opacity: 1; }
 @media (hover: none) { .gf-opt-del { opacity: 1; } }
@@ -928,11 +957,10 @@ button, [role="button"], [role="tab"], [role="option"],
   min-width: 44px;
 }
 input:not([type="checkbox"]):not([type="radio"]),
-select, textarea,
-input[type="checkbox"], input[type="radio"] {
+select, textarea {
   min-height: 44px;
 }
-input[type="checkbox"], input[type="radio"] { min-width: 44px; }
+.check-hit, .gf-opt-key { min-width: 44px; min-height: 44px; }
 .input[class*="!min-h-"] { min-height: 44px !important; }
 td a:not([class*="btn"]), a.lnk, a.auth-label {
   display: inline-flex;
