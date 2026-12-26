@@ -64,7 +64,7 @@ export default function HelpCenter() {
         <div className="mx-auto flex h-14 max-w-4xl items-center gap-2 px-4">
           <LogoMark size={22} />
           <div className="min-w-0">
-            <div className="text-[13px] font-bold leading-tight">FlowCBT</div>
+            <div className="text-[13px] font-bold leading-tight">Nilayku</div>
             <div className="text-[10px] text-muted">Pusat Bantuan</div>
           </div>
           <div className="ml-auto flex items-center gap-1.5">
@@ -110,7 +110,7 @@ export default function HelpCenter() {
                 ))}
               </div>
               <p className="mt-6 border-t border-border pt-3 text-[11px] text-muted">
-                FlowCBT — Ujian Berbasis Komputer · dicetak dari Pusat Bantuan
+                Nilayku — Ujian tenang, nilai jelas. · dicetak dari Pusat Bantuan
               </p>
             </article>
           </section>
@@ -118,7 +118,7 @@ export default function HelpCenter() {
           <div className="space-y-6">
             <div>
               <div className="section-label">Bantuan & panduan</div>
-              <h1 className="mt-1 text-2xl font-bold tracking-tight">Pusat Bantuan FlowCBT</h1>
+              <h1 className="mt-1 text-2xl font-bold tracking-tight">Pusat Bantuan Nilayku</h1>
               <p className="mt-1.5 text-sm leading-relaxed text-muted">
                 Cari jawaban berdasarkan tugas atau topik. Panduan di bawah juga dapat dicetak dan dibagikan ke guru, operator, atau siswa.
               </p>

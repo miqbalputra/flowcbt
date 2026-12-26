@@ -266,7 +266,7 @@ export async function resetStudentData(
   const results = await Promise.all([...names].map(deleteDatabase))
   await clearStudentCaches(strictCaches)
   if (results.some(ok => !ok)) {
-    throw new Error('Data sesi lama tidak dapat dibersihkan. Tutup tab FlowCBT lain lalu coba lagi.')
+    throw new Error('Data sesi lama tidak dapat dibersihkan. Tutup tab Nilayku lain lalu coba lagi.')
   }
 }
 
@@ -285,7 +285,7 @@ export async function prepareStudentAccount(
     // Captured before access tokens are replaced. If the legacy owner is
     // unknown or different, its DB must never be migrated into this account.
     const deleted = await deleteDatabase(LEGACY_DB_NAME)
-    if (!deleted) throw new Error('Data sesi lama tidak dapat dibersihkan. Tutup tab FlowCBT lain lalu coba lagi.')
+    if (!deleted) throw new Error('Data sesi lama tidak dapat dibersihkan. Tutup tab Nilayku lain lalu coba lagi.')
     if (!previous) await clearStudentCaches()
   }
 }
@@ -308,7 +308,7 @@ export async function clearStudentCaches(strict = false): Promise<void> {
     // mode is reserved for explicit logout/account-partition wipe promises.
     if (!strict) return
     const detail = error instanceof Error && error.message ? ` ${error.message}` : ''
-    throw new Error(`Cache data sesi tidak dapat dibersihkan. Tutup tab FlowCBT lain lalu coba lagi.${detail}`)
+    throw new Error(`Cache data sesi tidak dapat dibersihkan. Tutup tab Nilayku lain lalu coba lagi.${detail}`)
   }
 }
 

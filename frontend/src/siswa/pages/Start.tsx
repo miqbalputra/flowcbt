@@ -277,7 +277,7 @@ export default function Start() {
 
       {mobileNeedsApp && (
         <div role="alert" className="mb-4 rounded-md border border-warn-line bg-warn-soft p-3 text-[13px] leading-relaxed text-warn">
-          <b>Ujian ini wajib menggunakan aplikasi Android FlowCBT di ponsel.</b> Browser mobile tidak dapat
+          <b>Ujian ini wajib menggunakan aplikasi Android Nilayku di ponsel.</b> Browser mobile tidak dapat
           memulai ujian ini. Pasang aplikasi terlebih dahulu lalu masuk kembali dari aplikasi.
           <div className="mt-2">
             <Link to="/download/android" className="btn-primary btn-sm">Unduh aplikasi Android</Link>
@@ -286,7 +286,7 @@ export default function Start() {
       )}
       {nativeNeedsAttention && !nativeChecking && (
         <div role="alert" className="mb-4 rounded-md border border-warn-line bg-warn-soft p-3 text-[13px] leading-relaxed text-warn">
-          <b>Status perangkat belum siap.</b> {nativeDeviceError || 'Lengkapi pemeriksaan perangkat di aplikasi Android FlowCBT.'}
+          <b>Status perangkat belum siap.</b> {nativeDeviceError || 'Lengkapi pemeriksaan perangkat di aplikasi Android Nilayku.'}
           <div className="mt-2">
             <button
               type="button"
@@ -368,7 +368,7 @@ export default function Start() {
                 <li className="flex items-start justify-between gap-3">
                   <span className="inline-flex items-center gap-2 text-muted">
                     <IconShield size={15} className="text-success" aria-hidden />
-                    Aplikasi Android FlowCBT
+                    Aplikasi Android Nilayku
                   </span>
                   <span className="text-right font-semibold text-success">Aktif</span>
                 </li>
@@ -525,7 +525,7 @@ export default function Start() {
                 {agree && !tokenOk && ' Masukkan token ujian terlebih dahulu.'}
                 {agree && tokenOk && !online && ' Sambungkan internet untuk memulai.'}
                 {agree && tokenOk && online && cameraRequired && cameraOn && !camOk && ' Persetujuan kamera wajib dicentang.'}
-                {mobileNeedsApp && ' Ujian ini wajib dibuka melalui aplikasi Android FlowCBT.'}
+                {mobileNeedsApp && ' Ujian ini wajib dibuka melalui aplikasi Android Nilayku.'}
                 {nativeNeedsAttention && ' Selesaikan pemeriksaan perangkat di aplikasi Android terlebih dahulu.'}
               </p>
               <Link to="/s/exams" className="btn-ghost btn-block">Batal, kembali ke daftar</Link>
@@ -548,7 +548,7 @@ function ruleItems(rules: RulesCfg): { text: string; forbidden: boolean }[] {
   ]
   if (rules.require_android_app) {
     items.push({
-      text: 'Di ponsel, ujian wajib dibuka melalui aplikasi Android FlowCBT dengan Status Perangkat yang siap.',
+      text: 'Di ponsel, ujian wajib dibuka melalui aplikasi Android Nilayku dengan Status Perangkat yang siap.',
       forbidden: false,
     })
   }

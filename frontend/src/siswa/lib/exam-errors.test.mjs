@@ -22,7 +22,7 @@ test('login-mode and token errors remain clear', () => {
 })
 
 test('android app requirement errors are actionable', () => {
-  assert.match(examErrorMessage({ code: 'ANDROID_APP_REQUIRED' }), /aplikasi Android FlowCBT/)
+  assert.match(examErrorMessage({ code: 'ANDROID_APP_REQUIRED' }), /aplikasi Android Nilayku/)
   assert.match(examErrorMessage({ code: 'ANDROID_APP_REQUIRED' }), /halaman unduhan/)
   assert.match(examErrorMessage({ code: 'DEVICE_NOT_READY' }), /Status Perangkat/)
 })

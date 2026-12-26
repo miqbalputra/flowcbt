@@ -77,7 +77,7 @@ export function SiswaLayout({
         <div className={`mx-auto flex h-14 w-full ${max} items-center gap-3 px-4`}>
           <LogoMark size={22} />
           <div className="hidden shrink-0 border-l border-ink-line pl-3 sm:block">
-            <div className="text-[13px] font-bold leading-tight tracking-tight">FlowCBT</div>
+            <div className="text-[13px] font-bold leading-tight tracking-tight">Nilayku</div>
             <div className="text-[10px] uppercase tracking-wider text-ink-muted">Sistem Ujian</div>
           </div>
           <div className="min-w-0 flex-1">
@@ -108,7 +108,7 @@ export function SiswaLayout({
 
       <footer className="border-t border-border bg-surface">
         <div className={`mx-auto flex w-full ${max} flex-col gap-1 px-4 py-3 text-[11px] text-muted sm:flex-row sm:items-center sm:justify-between`}>
-          <span>FlowCBT — Ujian Berbasis Komputer</span>
+          <span>Nilayku — Ujian tenang, nilai jelas.</span>
           <span className="flex flex-wrap items-center gap-1.5">
             <HelpButton compact />
             <span className="sm:hidden"><ConnStatus /></span>

@@ -1,7 +1,9 @@
-# FlowCBT Ujian — Aplikasi Android
+# Nilayku Ujian — Aplikasi Android
 
-Aplikasi peserta Android (Kotlin + Jetpack Compose + WebView aman) untuk FlowCBT.
-Aplikasi membungkus halaman siswa FlowCBT melalui HTTPS dan menambahkan
+> **Nilayku — Ujian tenang, nilai jelas.**
+
+Aplikasi peserta Android (Kotlin + Jetpack Compose + WebView aman) untuk Nilayku.
+Aplikasi membungkus halaman siswa Nilayku melalui HTTPS dan menambahkan
 pemeriksaan perangkat native sebelum ujian dimulai.
 
 ## Fitur
@@ -19,7 +21,7 @@ pemeriksaan perangkat native sebelum ujian dimulai.
   - `getDeviceStatus()` → JSON status boolean perangkat
   - `openDeviceCheck()` → buka layar Persiapan Ujian
   - `getAppVersion()`
-- WebView hanya mengizinkan navigasi HTTPS ke domain FlowCBT yang dikonfigurasi,
+- WebView hanya mengizinkan navigasi HTTPS ke domain Nilayku yang dikonfigurasi,
   menolak SSL error, file access dimatikan, dan debugging WebView dimatikan.
 - `FLAG_SECURE` (blokir screenshot/rekaman), portrait, keep screen on.
 - Izin kamera untuk proktor snapshot lewat `WebChromeClient.onPermissionRequest`.
@@ -44,10 +46,10 @@ cd android
 # APK: app/build/outputs/apk/debug/app-debug.apk
 ```
 
-URL FlowCBT dapat dioverride saat build:
+URL Nilayku dapat dioverride saat build (mis. setelah domain `nilayku.com` aktif):
 
 ```bash
-./gradlew assembleDebug -PflowcbtBaseUrl=https://cbt.sekolah.ac.id
+./gradlew assembleDebug -PflowcbtBaseUrl=https://nilayku.com
 ```
 
 ## Build release bertanda tangan
@@ -68,11 +70,11 @@ Atau gunakan secrets GitHub Actions:
 
 ## Distribusi APK
 
-1. Salin APK release/debug ke `frontend/dist/downloads/flowcbt-android.apk`
+1. Salin APK release/debug ke `frontend/dist/downloads/nilayku-android.apk`
    (halaman unduhan: `/download/android`).
 2. Verifikasi checksum:
    ```bash
-   sha256sum frontend/dist/downloads/flowcbt-android.apk
+   sha256sum frontend/dist/downloads/nilayku-android.apk
    ```
 3. Untuk distribusi luas, gunakan Google Play Internal Testing / Managed Google
    Play; root detection heuristik bukan jaminan anti-tamper. Play Integrity API
@@ -82,6 +84,14 @@ Atau gunakan secrets GitHub Actions:
 
 - APK membungkus halaman web yang sama; keputusan mulai ujian, penilaian, dan
   validasi tetap di server.
-- Pembatasan header/User-Agent (`FlowCBTAndroid/...`) dapat dipalsukan klien
+- Pembatasan header/User-Agent (`FlowCBTAndroid/...` (identifier teknis dipertahankan)) dapat dipalsukan klien
   lain; untuk keamanan tinggi gunakan Play Integrity / atestasi perangkat.
 - Mode kiosk penuh (blokir home/notifikasi) memerlukan Device Owner/MDM.
+
+## Catatan rebranding
+
+Nama tampilan produk sudah **Nilayku** (tagline **“Ujian tenang, nilai jelas.”**).
+Identifier teknis internal (`id.flowcbt.exam`, `FlowCBTNative`, `FlowCBTAndroid/`,
+key penyimpanan `flowcbt.*`) dipertahankan agar update APK dan sesi pengguna lama
+tidak rusak. Saat domain `nilayku.com` aktif, build ulang APK dengan
+`-PflowcbtBaseUrl=https://nilayku.com` memakai keystore yang sama.

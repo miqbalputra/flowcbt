@@ -267,7 +267,7 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
         aria-describedby="cp-help"
         className="cp-pop mt-[11vh] w-full max-w-xl overflow-hidden rounded-xl border border-border bg-surface shadow-lg outline-none"
       >
-        <h2 id="cp-title" className="sr-only">Navigasi cepat FlowCBT</h2>
+        <h2 id="cp-title" className="sr-only">Navigasi cepat Nilayku</h2>
         <div className="flex min-h-13 items-center gap-3 border-b border-border px-4">
           <IconSearch size={17} className="shrink-0 text-muted" aria-hidden />
           <input

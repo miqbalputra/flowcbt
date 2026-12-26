@@ -90,13 +90,13 @@ func ensureAndroidDeviceGate(ctx context.Context, tx pgx.Tx, ac AntiCheat, sid s
 		}
 		if !ready {
 			return httpx.NewErr(http.StatusForbidden, "DEVICE_NOT_READY",
-				"Periksa dan lengkapi Status Perangkat di aplikasi Android FlowCBT, lalu coba mulai ujian lagi.")
+				"Periksa dan lengkapi Status Perangkat di aplikasi Android Nilayku, lalu coba mulai ujian lagi.")
 		}
 		return nil
 	}
 	if isMobileBrowserRequest(r) {
 		return httpx.NewErr(http.StatusForbidden, "ANDROID_APP_REQUIRED",
-			"Ujian ini wajib dibuka melalui aplikasi Android FlowCBT. Unduh aplikasi terlebih dahulu lalu masuk dari aplikasi.")
+			"Ujian ini wajib dibuka melalui aplikasi Android Nilayku. Unduh aplikasi terlebih dahulu lalu masuk dari aplikasi.")
 	}
 	return nil
 }
@@ -114,7 +114,7 @@ func (m *Module) reportDeviceReadiness(w http.ResponseWriter, r *http.Request) {
 	}
 	if !isFlowCBTAndroidRequest(r) {
 		httpx.Error(w, httpx.NewErr(http.StatusForbidden, "ANDROID_APP_REQUIRED",
-			"Laporan kesiapan perangkat hanya diterima dari aplikasi Android FlowCBT."))
+			"Laporan kesiapan perangkat hanya diterima dari aplikasi Android Nilayku."))
 		return
 	}
 	var req deviceReadinessRequest

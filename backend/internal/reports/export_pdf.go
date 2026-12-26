@@ -15,7 +15,7 @@ func (m *Module) pdfRekap(w http.ResponseWriter, filename, code, title string, r
 	pdfgen.Header(pdf, pdfgen.Opts{
 		Title:    "Rekap Nilai — " + title,
 		Subtitle: fmt.Sprintf("Kode ujian: %s · Dicetak %s", code, pdfgen.NowStamp()),
-		Footer:   "FlowCBT — Rekap Nilai",
+		Footer:   "Nilayku — Rekap Nilai",
 		Widths:   []float64{0.6, 3, 1.8, 1.1, 1.5, 1.5, 1.1, 1.3, 0.9, 1.2, 1.3, 1.2},
 		Aligns:   []string{"C", "L", "L", "C", "L", "L", "R", "R", "R", "R", "L", "L"},
 	})

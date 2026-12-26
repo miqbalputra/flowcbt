@@ -31,9 +31,9 @@ export function examErrorMessage(error: unknown, isGuest = false): string {
     case 'ACCOUNT_LINKING_DISABLED':
       return 'Penautan identitas pada jalur tamu dinonaktifkan. Masuk sebagai tamu anonim tanpa NIS/kartu, atau gunakan login akun sekolah.'
     case 'ANDROID_APP_REQUIRED':
-      return 'Ujian ini wajib dibuka melalui aplikasi Android FlowCBT di ponsel. Pasang aplikasi melalui halaman unduhan, lalu buka ujian dari aplikasi tersebut.'
+      return 'Ujian ini wajib dibuka melalui aplikasi Android Nilayku di ponsel. Pasang aplikasi melalui halaman unduhan, lalu buka ujian dari aplikasi tersebut.'
     case 'DEVICE_NOT_READY':
-      return 'Status perangkat belum memenuhi syarat ujian. Buka aplikasi Android FlowCBT, lengkapi Persiapan Ujian → Status Perangkat, lalu coba mulai lagi.'
+      return 'Status perangkat belum memenuhi syarat ujian. Buka aplikasi Android Nilayku, lengkapi Persiapan Ujian → Status Perangkat, lalu coba mulai lagi.'
     case 'VALIDATION':
       return userFacingErrorMessage(error, 'Data yang dikirim belum lengkap. Periksa kembali isian Anda.')
     default:

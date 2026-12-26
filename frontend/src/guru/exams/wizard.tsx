@@ -322,7 +322,7 @@ export default function ExamWizard() {
         `Kode ujian: *${done.code}*`,
         `Token: *${done.token}*`,
         `Dibuka: ${fmtDateTime(form.open_at)} — ditutup: ${fmtDateTime(form.close_at)} (WIB)`,
-        'Mau pakai FlowCBT. Semangat mengerjakan!',
+        'Mau pakai Nilayku. Semangat mengerjakan!',
       ].join('\n')
     : ''
 
@@ -942,7 +942,7 @@ export default function ExamWizard() {
                       onChange={e => set('anti_cheat_require_android_app', e.target.checked)}
                     />
                     <span className="text-sm">
-                      Wajib aplikasi Android FlowCBT di ponsel (blokir browser mobile; default off)
+                      Wajib aplikasi Android Nilayku di ponsel (blokir browser mobile; default off)
                     </span>
                   </label>
                 </div>

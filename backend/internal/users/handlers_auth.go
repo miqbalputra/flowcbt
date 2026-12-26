@@ -200,9 +200,9 @@ func (m *Module) register(w http.ResponseWriter, r *http.Request) {
 			tenantID, fullName, email, strings.TrimSpace(req.Phone), hash, auth.SHA256Hex(verifyToken)).Scan(&userID); err != nil {
 			return err
 		}
-		body := m.actionEmailBody("Verifikasi email untuk mengaktifkan akun FlowCBT Anda.", "/register", verifyToken,
+		body := m.actionEmailBody("Verifikasi email untuk mengaktifkan akun Nilayku Anda.", "/register", verifyToken,
 			"Token verifikasi ini hanya boleh dipakai satu kali.")
-		return mailq.Enqueue(r.Context(), tx, tenantID, email, "Verifikasi email FlowCBT", body)
+		return mailq.Enqueue(r.Context(), tx, tenantID, email, "Verifikasi email Nilayku", body)
 	})
 	if err != nil {
 		httpx.Error(w, err)
@@ -624,7 +624,7 @@ func forgotPasswordTx(ctx context.Context, tx authTx, email, rawToken, body stri
 	if err != nil {
 		return false, err
 	}
-	if err := mailq.Enqueue(ctx, tx, tenantID, normalEmail(email), "Reset password FlowCBT", body); err != nil {
+	if err := mailq.Enqueue(ctx, tx, tenantID, normalEmail(email), "Reset password Nilayku", body); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -648,7 +648,7 @@ func (m *Module) forgotPassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	email := normalEmail(req.Email)
-	body := m.actionEmailBody("Gunakan token berikut untuk mengatur ulang password FlowCBT Anda.", "/reset-password", token,
+	body := m.actionEmailBody("Gunakan token berikut untuk mengatur ulang password Nilayku Anda.", "/reset-password", token,
 		"Token berlaku 1 jam dan menjadi tidak valid setelah password diubah.")
 	found := false
 	if err := m.a.DB.WithAdminTx(r.Context(), func(tx pgx.Tx) error {
@@ -854,7 +854,7 @@ func changeEmailTx(ctx context.Context, tx authTx, userID, tenantID, newEmail, r
 	if err != nil {
 		return err
 	}
-	return mailq.Enqueue(ctx, tx, tenantID, newEmail, "Verifikasi email baru FlowCBT", body)
+	return mailq.Enqueue(ctx, tx, tenantID, newEmail, "Verifikasi email baru Nilayku", body)
 }
 
 func (m *Module) changeEmail(w http.ResponseWriter, r *http.Request) {
@@ -876,7 +876,7 @@ func (m *Module) changeEmail(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, err)
 		return
 	}
-	body := m.actionEmailBodyWithContext("Verifikasi alamat email baru untuk akun FlowCBT Anda.", "/verify-email", token,
+	body := m.actionEmailBodyWithContext("Verifikasi alamat email baru untuk akun Nilayku Anda.", "/verify-email", token,
 		"Email lama tetap berlaku sampai token ini dikonfirmasi. Token hanya dapat dipakai satu kali.", "change-email")
 	if err := m.a.DB.WithAdminTx(r.Context(), func(tx pgx.Tx) error {
 		return changeEmailTx(r.Context(), tx, c.UserID, c.TenantID, newEmail, token, body)

@@ -88,10 +88,10 @@ export const COPY = {
     statusLoading: 'Memuat status 2FA…',
   },
   pwa: {
-    title: 'Versi baru FlowCBT tersedia',
+    title: 'Versi baru Nilayku tersedia',
     checking: 'Memeriksa apakah masih ada ujian yang sedang dikerjakan…',
     ready:
-      'Versi baru sudah tersedia. Selesaikan ujian, lalu tutup semua tab FlowCBT dan buka kembali untuk memakai versi terbaru.',
+      'Versi baru sudah tersedia. Selesaikan ujian, lalu tutup semua tab Nilayku dan buka kembali untuk memakai versi terbaru.',
     deferred:
       'Masih ada ujian yang sedang dikerjakan atau jawaban yang belum terkirim. Tetap gunakan versi ini sampai ujian selesai dan jawaban terkirim.',
     confirming: 'Memeriksa sekali lagi apakah aman memperbarui sekarang…',

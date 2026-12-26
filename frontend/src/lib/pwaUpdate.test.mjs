@@ -79,7 +79,7 @@ test('first install bukan update dan instruksi natural tidak mengklaim update ak
 
   assert.equal(PWA_CLEANUP_PHASE, 'natural-activate')
   assert.match(PWA_REOPEN_INSTRUCTION, /Versi baru belum aktif/)
-  assert.match(PWA_REOPEN_INSTRUCTION, /tutup SEMUA tab FlowCBT/)
+  assert.match(PWA_REOPEN_INSTRUCTION, /tutup SEMUA tab Nilayku/)
   assert.match(PWA_REOPEN_INSTRUCTION, /semua jawaban terkirim/)
 })
 

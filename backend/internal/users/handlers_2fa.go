@@ -126,7 +126,7 @@ func (m *Module) twofaSetup(w http.ResponseWriter, r *http.Request) {
 		}
 		secret = &s
 	}
-	uri := auth.TOTPProvisioningURI("FlowCBT", email, *secret)
+	uri := auth.TOTPProvisioningURI("Nilayku", email, *secret)
 	png, err := qrcode.Encode(uri, qrcode.Medium, 220)
 	if err != nil {
 		httpx.Error(w, err)

@@ -307,7 +307,7 @@ export default function Login() {
         )}
 
         <p className="text-center text-[11px] leading-relaxed text-muted">
-          Dengan melanjutkan, Anda menyetujui ketentuan layanan dan kebijakan privasi FlowCBT.
+          Dengan melanjutkan, Anda menyetujui ketentuan layanan dan kebijakan privasi Nilayku.
         </p>
       </div>
     </AuthShell>

@@ -34,7 +34,7 @@
 | CSS entri (gzip) | 14,3 KB | — (informasi) | — |
 | JS rute pertama terbesar (gzip) | 15,4 KB | 60 KB | PASS |
 | Font terunduh pertama (`.woff2`) | 86,6 KB (2 berkas: Inter Latin 47,1 KB + JetBrains Mono Latin 39,5 KB) | 100 KB | PASS |
-| Precache siswa | 606,2 KB (34 entri) | 620 KB | PASS |
+| Precache siswa | 616,9 KB (34 entri) | 620 KB | PASS |
 
 ### Efek EF-03 (subset font Latin)
 

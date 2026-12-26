@@ -82,7 +82,7 @@ func (m *Module) renderCardsPDFTo(output io.Writer, meta *examMeta, profile *sch
 	pdf.SetMargins(0, 0, 0)
 	pdf.SetAutoPageBreak(false, 0)
 	pdf.SetTitle("Kartu Peserta — "+meta.Name, true)
-	pdf.SetCreator("FlowCBT", true)
+	pdf.SetCreator("Nilayku", true)
 	if info := pdf.RegisterImageOptionsReader("emblem", fpdf.ImageOptions{ImageType: "PNG"}, bytes.NewReader(emblemPNG)); info == nil {
 		return pdf.Error()
 	}

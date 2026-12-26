@@ -122,7 +122,7 @@ func TestForgotPasswordTxHashesTokenAndEnqueuesEmail(t *testing.T) {
 	if err := json.Unmarshal([]byte(job.args[1].(string)), &payload); err != nil {
 		t.Fatal(err)
 	}
-	if payload["to"] != "user@example.com" || payload["subject"] != "Reset password FlowCBT" || payload["body"] != "email body" {
+	if payload["to"] != "user@example.com" || payload["subject"] != "Reset password Nilayku" || payload["body"] != "email body" {
 		t.Errorf("payload email salah: %+v", payload)
 	}
 }

@@ -101,7 +101,7 @@ function DocumentTitleAndMain() {
   const location = useLocation()
   const title = titleForPath(location.pathname, location.search)
   useEffect(() => {
-    document.title = `${title} — FlowCBT`
+    document.title = `${title} — Nilayku`
     const root = document.getElementById('root')
     if (!root) return
     let observer: MutationObserver | undefined

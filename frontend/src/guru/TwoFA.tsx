@@ -307,7 +307,7 @@ export default function TwoFAPanel({ active = true }: { active?: boolean }) {
               <li>Masukkan kode 6 digit yang muncul untuk mengaktifkan.</li>
             </ol>
             <div className="flex flex-col items-center gap-3 rounded-lg border border-border bg-canvas p-4">
-              <img src={setup.qr_data_url} alt="QR 2FA FlowCBT" width={180} height={180} className="rounded-md bg-white" />
+              <img src={setup.qr_data_url} alt="QR 2FA Nilayku" width={180} height={180} className="rounded-md bg-white" />
               <div className="flex w-full items-center justify-center gap-1.5">
                 <code className="mono break-all rounded border border-border bg-surface px-2 py-1 text-xs tracking-widest">{setup.secret}</code>
                 <button type="button" className="btn-quiet h-11 w-11 shrink-0 !p-0" aria-label="Salin kunci" title="Salin kunci"

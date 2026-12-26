@@ -116,7 +116,7 @@ func runWithOptions(migrateOnly, rotateAppRoleOnly bool) error {
 
 	serverErr := make(chan error, 1)
 	go func() {
-		slog.Info("FlowCBT API berjalan", "addr", srv.Addr, "env", cfg.Env)
+		slog.Info("Nilayku API berjalan", "addr", srv.Addr, "env", cfg.Env)
 		serverErr <- srv.ListenAndServe()
 	}()
 
@@ -276,7 +276,7 @@ func seed(ctx context.Context, d *db.DB, cfg *config.Config) {
 	}
 	_, err = d.Admin.Exec(ctx, `
 		INSERT INTO users(name, email, password_hash, role, status, email_verified_at)
-		VALUES ('Super Admin FlowCBT', $1, $2, 'superadmin', 'active', now())
+		VALUES ('Super Admin Nilayku', $1, $2, 'superadmin', 'active', now())
 		ON CONFLICT DO NOTHING`, cfg.SeedSuperAdminEmail, hash)
 	if err != nil {
 		slog.Warn("seed superadmin", "err", err)

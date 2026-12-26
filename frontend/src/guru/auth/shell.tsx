@@ -22,7 +22,7 @@ const STORY = [
   },
   {
     me: false,
-    head: 'FlowCBT',
+    head: 'Nilayku',
     lines: [
       'Paket “Tryout Numerasi #1” siap — 20 soal campuran AKM.',
       'Kamis 07.30 · XI IPA 1–3 · 84 peserta · token sekali-pakai.',
@@ -32,7 +32,7 @@ const STORY = [
 ]
 
 export function AuthShell({ title, subtitle, children }: { title: string; subtitle?: string; children: ReactNode }) {
-  useEffect(() => { document.title = `${title} — FlowCBT` }, [title])
+  useEffect(() => { document.title = `${title} — Nilayku` }, [title])
   return (
     <div className="min-h-dvh bg-bg text-text">
       <div className="grid min-h-dvh lg:grid-cols-[1.1fr_1fr]">
@@ -42,8 +42,8 @@ export function AuthShell({ title, subtitle, children }: { title: string; subtit
             <div className="flex items-center gap-2.5">
               <LogoMark size={30} />
               <div>
-                <div className="text-[15px] font-bold leading-tight tracking-tight">FlowCBT</div>
-                <div className="text-[10px] uppercase tracking-[0.14em] text-ink-muted">Ruang Kerja Ujian</div>
+                <div className="text-[15px] font-bold leading-tight tracking-tight">Nilayku</div>
+                <div className="text-[10px] uppercase tracking-[0.14em] text-ink-muted">Ujian tenang, nilai jelas.</div>
               </div>
             </div>
 
@@ -129,7 +129,10 @@ export function AuthShell({ title, subtitle, children }: { title: string; subtit
             <div className="mb-6 flex items-center justify-between animate-rise">
               <span className="inline-flex items-center gap-2">
                 <LogoMark size={22} />
-                <span className="text-[17px] font-bold tracking-tight">FlowCBT</span>
+                <span className="flex flex-col leading-tight">
+                  <span className="text-[17px] font-bold tracking-tight">Nilayku</span>
+                  <span className="text-[10px] text-muted">Ujian tenang, nilai jelas.</span>
+                </span>
               </span>
               <ThemeToggle />
             </div>

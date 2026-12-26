@@ -46,9 +46,9 @@ export default defineConfig({
       },
       manifest: {
         id: 'flowcbt-siswa',
-        name: 'FlowCBT Siswa',
-        short_name: 'FlowCBT',
-        description: 'Ujian online yang tetap jalan walau internet putus',
+        name: 'Nilayku Siswa',
+        short_name: 'Nilayku',
+        description: 'Nilayku — Ujian tenang, nilai jelas. Ujian online yang tetap jalan walau internet putus.',
         lang: 'id',
         start_url: '/s/login',
         scope: '/s/',

@@ -66,7 +66,7 @@ func TestAndroidClientAndMobileBrowserDetection(t *testing.T) {
 	mobileReq := httptest.NewRequest(http.MethodPost, "/api/v1/student/exams/1/start", nil)
 	mobileReq.Header.Set("User-Agent", "Mozilla/5.0 (Linux; Android 14; SM-A145) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36")
 	if isFlowCBTAndroidRequest(mobileReq) {
-		t.Fatal("browser mobile biasa bukan aplikasi Android FlowCBT")
+		t.Fatal("browser mobile biasa bukan aplikasi Android Nilayku")
 	}
 	if !isMobileBrowserRequest(mobileReq) {
 		t.Fatal("browser Android harus terdeteksi mobile")

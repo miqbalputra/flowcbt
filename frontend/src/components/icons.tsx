@@ -27,9 +27,7 @@ function I({ size = 18, children, ...rest }: IconProps & { children: ReactNode }
 export const LogoMark = ({ size = 28 }: { size?: number }) => (
   <svg width={size} height={size} viewBox="0 0 32 32" aria-hidden="true">
     <rect x="1" y="1" width="30" height="30" rx="7" fill="#2563EB" />
-    <path d="M9 23V9h11" stroke="#FFFFFF" strokeWidth="3.2" strokeLinecap="round" fill="none" />
-    <path d="M9 16h8" stroke="#FFFFFF" strokeWidth="3.2" strokeLinecap="round" />
-    <circle cx="23.5" cy="20" r="2.2" fill="#93C5FD" />
+    <path d="M9.5 22.5V9.5l13 13v-13" stroke="#FFFFFF" strokeWidth="3.2" strokeLinecap="round" strokeLinejoin="round" fill="none" />
   </svg>
 )
 

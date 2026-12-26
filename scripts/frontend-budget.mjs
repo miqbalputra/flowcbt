@@ -92,7 +92,7 @@ const report = { generatedAt: new Date().toISOString(), enforce: ENFORCE, budget
 if (JSON_OUT) {
   console.log(JSON.stringify(report, null, 2))
 } else {
-  console.log('FlowCBT — Laporan Anggaran Frontend (EF-01/EF-03)')
+  console.log('Nilayku — Laporan Anggaran Frontend (EF-01/EF-03)')
   console.log(`Entry JS: ${entryJs.join(', ')}`)
   console.log(`Entry CSS: ${entryCss.join(', ') || '—'} (${fmt(metrics.entryCssGzip)} gzip)`)
   console.log(`Font: ${fonts.length} berkas (${fmt(metrics.fontRaw)})`)

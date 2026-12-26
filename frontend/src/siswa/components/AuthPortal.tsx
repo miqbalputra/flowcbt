@@ -42,8 +42,8 @@ export function AuthPortal({
             <div className="flex items-center gap-2.5">
               <LogoMark size={30} />
               <div>
-                <div className="text-[15px] font-bold leading-tight tracking-tight">FlowCBT</div>
-                <div className="text-[10px] uppercase tracking-[0.14em] text-ink-muted">Portal Peserta Ujian</div>
+                <div className="text-[15px] font-bold leading-tight tracking-tight">Nilayku</div>
+                <div className="text-[10px] uppercase tracking-[0.14em] text-ink-muted">Ujian tenang, nilai jelas.</div>
               </div>
             </div>
 
@@ -148,7 +148,10 @@ export function AuthPortal({
             <div className="mb-6 flex items-center justify-between animate-rise">
               <span className="inline-flex items-center gap-2">
                 <LogoMark size={22} />
-                <span className="text-[17px] font-bold tracking-tight">FlowCBT</span>
+                <span className="flex flex-col leading-tight">
+                  <span className="text-[17px] font-bold tracking-tight">Nilayku</span>
+                  <span className="text-[10px] text-muted">Ujian tenang, nilai jelas.</span>
+                </span>
               </span>
               <ThemeToggle />
             </div>
@@ -161,7 +164,7 @@ export function AuthPortal({
             {isMobileBrowser() && (
               <div className="mt-5 rounded-md border border-primary-line bg-primary-soft p-3 text-[12px] leading-relaxed">
                 <b className="text-primary">Ujian di ponsel?</b> Beberapa ujian wajib dibuka melalui
-                aplikasi Android FlowCBT.{' '}
+                aplikasi Android Nilayku.{' '}
                 <a className="font-semibold text-primary underline" href="/download/android">
                   Unduh aplikasi Android
                 </a>

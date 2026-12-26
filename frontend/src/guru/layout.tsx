@@ -93,7 +93,7 @@ function titleFor(pathname: string): string {
     [/^\/settings/, 'Pengaturan'],
   ]
   for (const [re, t] of rules) if (re.test(pathname)) return t
-  return 'FlowCBT'
+  return 'Nilayku'
 }
 
 /** Sesi masih dihidupkan dari token tersimpan (/auth/me) */
@@ -103,7 +103,7 @@ function SessionBoot() {
       <div className="w-full max-w-sm space-y-3 rounded-lg border border-border bg-surface p-6 text-center shadow-xs">
         <div className="flex items-center justify-center gap-2">
           <LogoMark size={26} />
-          <h1 className="text-lg font-bold tracking-tight">FlowCBT</h1>
+          <h1 className="text-lg font-bold tracking-tight">Nilayku</h1>
         </div>
         <div className="skeleton mx-auto h-3 w-2/3" />
         <div className="skeleton h-9 w-full" />
@@ -304,8 +304,8 @@ function Shell({ name, role, onLogout }: { name: string; role?: string; onLogout
         <div className="flex items-center gap-2.5 border-b border-border px-4 py-3.5">
           <LogoMark size={30} />
           <div className="min-w-0">
-            <div className="text-[15px] font-bold leading-tight tracking-tight">FlowCBT</div>
-            <div className="text-[11px] text-muted">Ruang Kerja Ujian</div>
+            <div className="text-[15px] font-bold leading-tight tracking-tight">Nilayku</div>
+            <div className="text-[11px] text-muted">Ujian tenang, nilai jelas.</div>
           </div>
         </div>
 
@@ -357,7 +357,7 @@ function Shell({ name, role, onLogout }: { name: string; role?: string; onLogout
         <header className="sticky top-0 z-30 border-b border-border bg-surface">
           <div className="flex h-14 items-center gap-2 px-3 sm:px-5">
             <div className="flex min-w-0 flex-1 items-center gap-2">
-              <span className="hidden text-xs text-muted sm:inline">FlowCBT</span>
+              <span className="hidden text-xs text-muted sm:inline">Nilayku</span>
               <span aria-hidden className="hidden text-muted sm:inline">/</span>
               <div className="truncate text-sm font-semibold sm:text-[15px]">{title}</div>
             </div>

@@ -41,7 +41,7 @@ export function HelpButton({ compact = false }: { compact?: boolean }) {
 
   async function copySupportDetail() {
     const text = [
-      'FlowCBT — detail halaman untuk dukungan',
+      'Nilayku — detail halaman untuk dukungan',
       `Topik bantuan: ${topic.title}`,
       `Halaman: ${loc.pathname}${loc.search}`,
       `Waktu: ${timeText} WIB`,

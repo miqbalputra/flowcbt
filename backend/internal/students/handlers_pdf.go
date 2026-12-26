@@ -40,7 +40,7 @@ func (m *Module) pdfTrackRecord(w http.ResponseWriter, filename string, s *stude
 	pdfgen.Header(pdf, pdfgen.Opts{
 		Title:    "Track Record Siswa — " + ident,
 		Subtitle: fmt.Sprintf("Kode: %s · Kelas: %s · Dicetak %s", s.StudentCode, pdfgen.OrDash(s.ClassName), pdfgen.NowStamp()),
-		Footer:   "FlowCBT — Track Record Siswa",
+		Footer:   "Nilayku — Track Record Siswa",
 	})
 	o := pdfgen.Opts{
 		Widths: []float64{2.4, 2.6, 0.8, 1.8, 1.1, 1.0, 1.0, 1.3},

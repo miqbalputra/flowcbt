@@ -1,5 +1,5 @@
 /// <reference lib="webworker" />
-// Service worker FlowCBT (injectManifest): precache shell statis + Web Push.
+// Service worker Nilayku (injectManifest): precache shell statis + Web Push.
 // API/grading/result/attempt TIDAK pernah di-runtime-cache. Paket soal untuk
 // offline disimpan eksplisit di IndexedDB per akun, bukan CacheStorage bersama.
 import { cleanupOutdatedCaches, createHandlerBoundToURL, precacheAndRoute } from 'workbox-precaching'
@@ -33,7 +33,7 @@ self.addEventListener('push', (event: any) => {
   let d: { title?: string; body?: string; url?: string; tag?: string } = {}
   try { d = event.data ? event.data.json() : {} } catch { /* payload bukan JSON */ }
   event.waitUntil(
-    self.registration.showNotification(d.title || 'FlowCBT', {
+    self.registration.showNotification(d.title || 'Nilayku', {
       body: d.body || '',
       icon: '/pwa-192.png',
       badge: '/pwa-192.png',

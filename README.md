@@ -1,6 +1,8 @@
-# FlowCBT
+# Nilayku
 
-**Computer Based Test (CBT) Ujian Online Multi-Sekolah, Berbayar (SaaS)** — sesuai `PRD_FlowCBT.md` v1.2.
+**Nilayku — Ujian tenang, nilai jelas.** Platform CBT & penilaian online multi-sekolah (SaaS) — sesuai `PRD_FlowCBT.md` v1.2.
+
+> Nama produk resmi: **Nilayku**. Identifier teknis internal (`flowcbt.*`, package Android `id.flowcbt.exam`, bridge native `FlowCBTNative`, header internal) dipertahankan agar sesi, data offline, dan update aplikasi yang sudah terpasang tidak rusak. Domain target: `nilayku.com`.
 
 Platform ujian berbasis komputer untuk sekolah/lembaga dari jenjang apa pun: guru membuat soal format AKM, menjadwalkan ujian, dan memantau real-time; siswa mengerjakan lewat browser (HP/komputer) dengan **mode offline penuh** — jawaban tersimpan lokal dan tersinkron otomatis saat online kembali.
 
@@ -26,6 +28,7 @@ Platform ujian berbasis komputer untuk sekolah/lembaga dari jenjang apa pun: gur
 │   ├── cmd/internal/runtimeconfig # Guard recovery bersama entrypoint
 │   └── internal/       # users, billing, students, questionsets,
 │                       # exams, reports, grading, auth, db, httpx, ...
+├── android/            # Aplikasi Android peserta (Kotlin + Compose + WebView aman)
 ├── frontend/           # React SPA + PWA (area guru src/guru, siswa src/siswa)
 ├── deploy/             # Dockerfile, docker-compose, catatan Coolify
 ├── docs/               # PROGRESS.md, konvensi

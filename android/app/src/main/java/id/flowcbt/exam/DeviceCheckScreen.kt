@@ -141,6 +141,22 @@ fun DeviceCheckScreen(
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text(
+            text = "Nilayku",
+            color = FlowPrimary,
+            fontSize = 20.sp,
+            fontWeight = FontWeight.Bold,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Text(
+            text = "Ujian tenang, nilai jelas.",
+            color = FlowMuted,
+            fontSize = 12.sp,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.height(10.dp))
+        Text(
             text = "Persiapan Ujian",
             color = FlowText,
             fontSize = 25.sp,
